@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Mic, MicOff, Camera } from 'lucide-react';
 import { ReactorState } from '../types/hud';
+import { WakeModeStatus } from '../hooks/useJarvisAudio';
 
 export interface TrapezoidCommand {
   id: string;
@@ -15,6 +16,7 @@ interface CenterArcReactorProps {
   now: Date;
   use24Hour: boolean;
   reactorState: ReactorState;
+  wakeStatus?: WakeModeStatus;
   audioLevel: number; // 0 to 1
   interactionCount: number;
   commands: TrapezoidCommand[];
@@ -72,6 +74,7 @@ export const CenterArcReactor: React.FC<CenterArcReactorProps> = ({
   now,
   use24Hour,
   reactorState,
+  wakeStatus = 'off',
   audioLevel,
   interactionCount,
   commands,
@@ -106,7 +109,11 @@ export const CenterArcReactor: React.FC<CenterArcReactorProps> = ({
 
   const statusText =
     reactorState === 'listening'
-      ? 'ESCUTANDO'
+      ? wakeStatus === 'standby'
+        ? 'DIGA "JARVIS"'
+        : wakeStatus === 'awake'
+          ? 'COMANDO ATIVO'
+          : 'ESCUTANDO'
       : reactorState === 'speaking'
         ? 'FALANDO'
         : reactorState === 'processing'

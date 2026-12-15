@@ -11,12 +11,18 @@ import {
   ExternalLink,
   Globe,
   Trash2,
+  Timer,
+  X,
 } from 'lucide-react';
-import { ChatMessage, ReactorState } from '../types/hud';
+import { ChatMessage, HudTimerItem, ReactorState } from '../types/hud';
+import { WakeModeStatus } from '../hooks/useJarvisAudio';
 
 interface TacticalConsoleProps {
   messages: ChatMessage[];
+  timers: HudTimerItem[];
+  onCancelTimer: (id: string) => void;
   reactorState: ReactorState;
+  wakeStatus: WakeModeStatus;
   ttsEnabled: boolean;
   onToggleTts: () => void;
   isListening: boolean;
@@ -28,9 +34,22 @@ interface TacticalConsoleProps {
   onDismissError: () => void;
 }
 
+function formatCountdown(sec: number): string {
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const rem = sec % 60;
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
 export const TacticalConsole: React.FC<TacticalConsoleProps> = ({
   messages,
+  timers,
+  onCancelTimer,
   reactorState,
+  wakeStatus,
   ttsEnabled,
   onToggleTts,
   isListening,
@@ -56,12 +75,46 @@ export const TacticalConsole: React.FC<TacticalConsoleProps> = ({
     await onSendMessage(trimmed);
   };
 
+  const micPlaceholder = isListening
+    ? wakeStatus === 'standby'
+      ? 'Escuta contínua ativa — diga "Jarvis" seguido do comando...'
+      : wakeStatus === 'awake'
+        ? 'Wake-word "Jarvis" reconhecida — diga seu comando agora...'
+        : 'Escutando comando de voz...'
+    : 'Transmitir diretiva ao J.A.R.V.I.S. (ex: "Crie um timer de 2 minutos", "Abra o terminal")...';
+
   return (
     <footer
       className={`relative z-30 w-full max-w-4xl mx-auto transition-opacity duration-300 ${
         stealthMode ? 'opacity-65 hover:opacity-100' : 'opacity-100'
       }`}
     >
+      {/* Active Countdown Timers Strip */}
+      {timers.length > 0 && (
+        <div className="mb-2 flex flex-wrap items-center gap-3 px-3.5 py-1.5 bg-[#040B0F]/88 border border-[#00F0FF]/45">
+          {timers.map((t) => (
+            <div
+              key={t.id}
+              className="flex items-center gap-2 font-tech text-xs text-[#E6FFFF]"
+            >
+              <Timer className="w-3.5 h-3.5 text-[#00F0FF]" />
+              <span className="text-[#00D8FF] uppercase">{t.label}</span>
+              <span className="text-[#00F0FF] tabular-nums font-semibold">
+                {formatCountdown(t.remainingSec)}
+              </span>
+              <button
+                type="button"
+                onClick={() => onCancelTimer(t.id)}
+                aria-label={`Cancelar cronômetro ${t.label}`}
+                className="text-[#007A8C] hover:text-[#FF9E00] cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Expandable Full Transcript Drawer */}
       {drawerOpen && (
         <div className="mb-2 max-h-60 overflow-y-auto hud-scroll bg-[#040B0F]/92 backdrop-blur-md border border-[#00F0FF]/45 p-3.5 space-y-2.5 shadow-[0_0_25px_rgba(0,240,255,0.14)]">
@@ -85,7 +138,7 @@ export const TacticalConsole: React.FC<TacticalConsoleProps> = ({
           ) : (
             messages.map((msg) => (
               <div key={msg.id} className="text-xs leading-relaxed">
-                <div className="flex items-center gap-2 font-tech text-[10px] text-[#007A8C]">
+                <div className="flex flex-wrap items-center gap-2 font-tech text-[10px] text-[#007A8C]">
                   <span
                     className={
                       msg.role === 'user'
@@ -103,6 +156,14 @@ export const TacticalConsole: React.FC<TacticalConsoleProps> = ({
                   </span>
                   <span>·</span>
                   <span>{msg.timestamp}</span>
+                  {msg.executedActions && msg.executedActions.length > 0 && (
+                    <>
+                      <span>·</span>
+                      <span className="text-[#00D8FF]">
+                        {msg.executedActions.join(' · ')}
+                      </span>
+                    </>
+                  )}
                 </div>
                 <p className="font-rajdhani text-sm text-[#E6FFFF]/95 mt-0.5 whitespace-pre-wrap">
                   {msg.text}
@@ -156,14 +217,25 @@ export const TacticalConsole: React.FC<TacticalConsoleProps> = ({
         </div>
       )}
 
-      {/* Latest Reply Strip + Grounding/Action shortcut */}
+      {/* Latest Reply Strip + Executed Actions Feedback + Grounding/Action shortcut */}
       {latestJarvis && !drawerOpen && (
         <div className="mb-2 px-4 py-2 bg-[#040B0F]/85 backdrop-blur-sm border border-[#007A8C]/50 flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 font-tech text-[10px] text-[#00D8FF]">
-              <span>J.A.R.V.I.S.</span>
+            <div className="flex flex-wrap items-center gap-2 font-tech text-[10px] text-[#00D8FF]">
+              <span>
+                {latestJarvis.role === 'system' ? 'SISTEMA' : 'J.A.R.V.I.S.'}
+              </span>
               <span>·</span>
               <span>{latestJarvis.timestamp}</span>
+              {latestJarvis.executedActions &&
+                latestJarvis.executedActions.length > 0 && (
+                  <>
+                    <span>·</span>
+                    <span className="text-[#00F0FF] truncate max-w-[320px]">
+                      {latestJarvis.executedActions.join(' · ')}
+                    </span>
+                  </>
+                )}
               {latestJarvis.groundingLinks &&
                 latestJarvis.groundingLinks.length > 0 && (
                   <>
@@ -208,10 +280,16 @@ export const TacticalConsole: React.FC<TacticalConsoleProps> = ({
         <button
           type="button"
           onClick={onToggleListen}
-          title={isListening ? 'Parar captura de voz' : 'Ativar comando de voz'}
+          title={
+            isListening
+              ? 'Parar captura de voz'
+              : 'Ativar comando de voz (ou clique no reator para interromper fala)'
+          }
           className={`p-2 border transition-colors cursor-pointer shrink-0 ${
             isListening
-              ? 'border-[#00F0FF] bg-[#00F0FF]/25 text-[#E6FFFF]'
+              ? wakeStatus === 'awake'
+                ? 'border-[#E6FFFF] bg-[#00F0FF]/35 text-[#E6FFFF]'
+                : 'border-[#00F0FF] bg-[#00F0FF]/25 text-[#E6FFFF]'
               : 'border-[#007A8C]/70 text-[#00D8FF] hover:border-[#00F0FF] hover:text-[#E6FFFF]'
           }`}
         >
@@ -226,11 +304,7 @@ export const TacticalConsole: React.FC<TacticalConsoleProps> = ({
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder={
-            isListening
-              ? 'Escutando comando de voz...'
-              : 'Transmitir diretiva ao J.A.R.V.I.S. (ex: "Qual o clima em Tóquio?", "Abrir Code Studio")...'
-          }
+          placeholder={micPlaceholder}
           className="flex-1 min-w-0 bg-transparent px-2 py-1 font-rajdhani text-sm sm:text-base text-[#E6FFFF] placeholder-[#007A8C] focus:outline-none"
         />
 

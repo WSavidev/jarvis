@@ -7,9 +7,14 @@ import {
   Terminal,
   MapPin,
   RefreshCw,
+  Calculator,
+  FolderKanban,
+  Globe,
+  AppWindow,
 } from 'lucide-react';
 import {
   HudModuleId,
+  LaunchableAppId,
   QuickLinkItem,
   WeatherData,
   WorkspaceCategory,
@@ -23,6 +28,7 @@ interface RightLauncherPanelProps {
   onRefreshWeather: (city?: string) => void;
   onOpenModule: (mod: HudModuleId) => void;
   onOpenCategory: (cat: WorkspaceCategory) => void;
+  onLaunchApp: (appId: LaunchableAppId) => void;
   stealthMode: boolean;
 }
 
@@ -46,6 +52,18 @@ const PRODUCTIVITY_MODULES: Array<{
   { id: 'system_terminal', label: 'Terminal do Sistema', icon: Terminal },
 ];
 
+const LOCAL_APPS: Array<{
+  id: LaunchableAppId;
+  label: string;
+  icon: React.FC<{ className?: string }>;
+}> = [
+  { id: 'browser', label: 'Navegador', icon: Globe },
+  { id: 'code_editor', label: 'Editor', icon: AppWindow },
+  { id: 'terminal', label: 'Shell OS', icon: Terminal },
+  { id: 'calculator', label: 'Calc', icon: Calculator },
+  { id: 'file_manager', label: 'Arquivos', icon: FolderKanban },
+];
+
 export const RightLauncherPanel: React.FC<RightLauncherPanelProps> = ({
   quickLinks,
   highlightedLinkId,
@@ -54,6 +72,7 @@ export const RightLauncherPanel: React.FC<RightLauncherPanelProps> = ({
   onRefreshWeather,
   onOpenModule,
   onOpenCategory,
+  onLaunchApp,
   stealthMode,
 }) => {
   const [editingCity, setEditingCity] = useState(false);
@@ -132,7 +151,15 @@ export const RightLauncherPanel: React.FC<RightLauncherPanelProps> = ({
                   strokeDasharray="10 4"
                 />
               </g>
-              <circle cx="60" cy="60" r="14" fill="#00F0FF" fillOpacity="0.2" stroke="#E6FFFF" strokeWidth="1.2" />
+              <circle
+                cx="60"
+                cy="60"
+                r="14"
+                fill="#00F0FF"
+                fillOpacity="0.2"
+                stroke="#E6FFFF"
+                strokeWidth="1.2"
+              />
             </svg>
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
               <span className="font-tech text-[9px] text-[#E6FFFF] tracking-widest">
@@ -179,7 +206,7 @@ export const RightLauncherPanel: React.FC<RightLauncherPanelProps> = ({
         </div>
       </section>
 
-      {/* Center-Right: Productivity Modules */}
+      {/* Center-Right: Productivity Modules + Local Allowlisted Apps */}
       <section className="flex flex-col items-end gap-1.5 pr-1">
         <span className="font-tech text-[10px] tracking-[0.2em] text-[#007A8C] uppercase mb-0.5">
           MÓDULOS DO SISTEMA
@@ -202,6 +229,25 @@ export const RightLauncherPanel: React.FC<RightLauncherPanelProps> = ({
             </button>
           );
         })}
+
+        {/* Allowlisted Local App Launchers */}
+        <div className="flex flex-wrap items-center justify-end gap-1.5 mt-1 pt-1.5 border-t border-[#0B2E36]/80">
+          {LOCAL_APPS.map((app) => {
+            const Icon = app.icon;
+            return (
+              <button
+                key={app.id}
+                type="button"
+                onClick={() => onLaunchApp(app.id)}
+                title={`Executar aplicativo local: ${app.label}`}
+                className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-tech tracking-wider text-[#00D8FF] bg-[#040B0F]/80 border border-[#007A8C]/60 hover:border-[#00F0FF] hover:text-[#E6FFFF] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Icon className="w-2.5 h-2.5 text-[#00F0FF]" />
+                <span>{app.label}</span>
+              </button>
+            );
+          })}
+        </div>
       </section>
 
       {/* Bottom-Right: Atmospheric Analysis */}

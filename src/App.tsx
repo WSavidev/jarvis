@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LeftTelemetryPanel } from './components/LeftTelemetryPanel';
 import {
   CenterArcReactor,
@@ -10,16 +10,30 @@ import { TacticalConsole } from './components/TacticalConsole';
 import { useJarvisAudio } from './hooks/useJarvisAudio';
 import {
   ChatMessage,
+  CodeSnippetItem,
+  CodeStudioPersistence,
   CodeStudioState,
   HudClientAction,
   HudModuleId,
+  HudPrefs,
+  HudTimerItem,
   JarvisChatResponse,
+  LaunchableAppId,
   NoteTaskItem,
   QuickLinkItem,
   ReactorState,
   WeatherData,
   WorkspaceCategory,
 } from './types/hud';
+
+const STORAGE_KEYS = {
+  notes: 'jarvis_hud_notes',
+  chatHistory: 'jarvis_hud_chat_history',
+  codeStudio: 'jarvis_hud_code_studio',
+  prefs: 'jarvis_hud_prefs',
+} as const;
+
+const MAX_CHAT_HISTORY = 50;
 
 const QUICK_LINKS: QuickLinkItem[] = [
   { id: 'gmail', label: 'Gmail', url: 'https://mail.google.com', category: 'Mail' },
@@ -36,12 +50,89 @@ const INITIAL_CODE_STUDIO: CodeStudioState = {
   code: `// Estúdio de Código J.A.R.V.I.S. Pronto\nexport function calcularEstabilidadeNucleo(carga: number, tempC: number): string {\n  const indice = Math.max(0, 100 - carga * 0.45 - Math.max(0, tempC - 28) * 1.2);\n  return \`ESTABILIDADE: \${indice.toFixed(1)}%\`;\n}`,
 };
 
+const DEFAULT_PREFS: HudPrefs = {
+  defaultCity: '',
+  use24Hour: true,
+  ttsEnabled: true,
+  userName: 'Senhor',
+};
+
+function loadPrefs(): HudPrefs {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.prefs);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<HudPrefs>;
+      return {
+        defaultCity: typeof parsed.defaultCity === 'string' ? parsed.defaultCity : '',
+        use24Hour: typeof parsed.use24Hour === 'boolean' ? parsed.use24Hour : true,
+        ttsEnabled: typeof parsed.ttsEnabled === 'boolean' ? parsed.ttsEnabled : true,
+        userName:
+          typeof parsed.userName === 'string' && parsed.userName.trim()
+            ? parsed.userName.trim()
+            : 'Senhor',
+      };
+    }
+  } catch {
+    // fallback para preferências padrão
+  }
+  return DEFAULT_PREFS;
+}
+
+function loadCodeStudioPersistence(): CodeStudioPersistence {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.codeStudio);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<CodeStudioPersistence>;
+      const current =
+        parsed.current &&
+        typeof parsed.current.code === 'string' &&
+        typeof parsed.current.title === 'string'
+          ? {
+              title: parsed.current.title,
+              language: parsed.current.language || 'typescript',
+              code: parsed.current.code,
+            }
+          : INITIAL_CODE_STUDIO;
+      const snippets = Array.isArray(parsed.snippets) ? parsed.snippets : [];
+      return { current, snippets };
+    }
+  } catch {
+    // fallback para estado inicial do estúdio
+  }
+  return {
+    current: INITIAL_CODE_STUDIO,
+    snippets: [],
+  };
+}
+
 function formatShortTime(d: Date): string {
   return d.toLocaleTimeString('pt-BR', {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
   });
+}
+
+function loadChatHistory(userName: string): ChatMessage[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.chatHistory);
+    if (raw) {
+      const parsed = JSON.parse(raw) as ChatMessage[];
+      if (Array.isArray(parsed)) {
+        return parsed.slice(-MAX_CHAT_HISTORY);
+      }
+    }
+  } catch {
+    // fallback para mensagem de boas-vindas
+  }
+  return [
+    {
+      id: 'welcome-1',
+      role: 'jarvis',
+      text: `Todos os sistemas do HUD estão operacionais e calibrados, ${userName}. Em que posso auxiliá-lo hoje?`,
+      timestamp: formatShortTime(new Date()),
+    },
+  ];
 }
 
 interface BatteryManagerLike {
@@ -53,34 +144,46 @@ interface BatteryManagerLike {
 
 export default function App() {
   const [now, setNow] = useState<Date>(() => new Date());
-  const [use24Hour, setUse24Hour] = useState(true);
+  const [prefs, setPrefs] = useState<HudPrefs>(() => loadPrefs());
   const [stealthMode, setStealthMode] = useState(false);
   const [voiceLiveMode, setVoiceLiveMode] = useState(false);
-  const [ttsEnabled, setTtsEnabled] = useState(true);
   const [isProcessing, setIsProcessing] = useState(false);
   const [isOnline, setIsOnline] = useState<boolean>(() => navigator.onLine);
 
-  // Telemetry state
+  const use24Hour = prefs.use24Hour;
+  const ttsEnabled = prefs.ttsEnabled;
+
+  // Telemetry state (browser fallback para caso telemetria OS não responda)
   const [batteryLevel, setBatteryLevel] = useState(100);
   const [batteryCharging, setBatteryCharging] = useState(false);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [memoryPercent, setMemoryPercent] = useState(68);
-  const [memoryDetail, setMemoryDetail] = useState('133G / 61G LIVRES');
+  const [memoryDetail, setMemoryDetail] = useState('SINCRONIZANDO...');
 
   // Weather state
   const [weather, setWeather] = useState<WeatherData | null>(null);
   const [weatherLoading, setWeatherLoading] = useState(false);
+
+  // Timers & Alarms state
+  const [timers, setTimers] = useState<HudTimerItem[]>([]);
 
   // HUD Modals & Productivity state
   const [activeModule, setActiveModule] = useState<HudModuleId | null>(null);
   const [activeCategory, setActiveCategory] =
     useState<WorkspaceCategory>('Documentos');
   const [highlightedLinkId, setHighlightedLinkId] = useState<string | null>(null);
-  const [codeStudio, setCodeStudio] =
-    useState<CodeStudioState>(INITIAL_CODE_STUDIO);
+
+  const initialStudio = useMemo(() => loadCodeStudioPersistence(), []);
+  const [codeStudio, setCodeStudio] = useState<CodeStudioState>(
+    initialStudio.current
+  );
+  const [codeSnippets, setCodeSnippets] = useState<CodeSnippetItem[]>(
+    initialStudio.snippets
+  );
+
   const [notes, setNotes] = useState<NoteTaskItem[]>(() => {
     try {
-      const saved = localStorage.getItem('jarvis_hud_notes');
+      const saved = localStorage.getItem(STORAGE_KEYS.notes);
       if (saved) return JSON.parse(saved) as NoteTaskItem[];
     } catch {
       // ignore storage errors
@@ -102,32 +205,59 @@ export default function App() {
       },
     ];
   });
+
   const [terminalLines, setTerminalLines] = useState<string[]>([
-    'CONSOLE TÁTICO J.A.R.V.I.S. v4.0 — CONECTADO',
+    'CONSOLE TÁTICO J.A.R.V.I.S. v4.5 — CONECTADO',
     "Digite 'help' para listar comandos locais ou envie qualquer diretiva diretamente ao J.A.R.V.I.S.",
   ]);
 
-  // Conversation state
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      id: 'welcome-1',
-      role: 'jarvis',
-      text: 'Todos os sistemas do HUD estão operacionais e calibrados, Senhor. Em que posso auxiliá-lo hoje?',
-      timestamp: formatShortTime(new Date()),
-    },
-  ]);
+  // Conversation state (persistido até 50 mensagens)
+  const [messages, setMessages] = useState<ChatMessage[]>(() =>
+    loadChatHistory(loadPrefs().userName)
+  );
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  // Persist notes locally
+  // Persistência em localStorage
   useEffect(() => {
     try {
-      localStorage.setItem('jarvis_hud_notes', JSON.stringify(notes));
+      localStorage.setItem(STORAGE_KEYS.prefs, JSON.stringify(prefs));
+    } catch {
+      // ignore
+    }
+  }, [prefs]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.notes, JSON.stringify(notes));
     } catch {
       // ignore
     }
   }, [notes]);
 
-  // Clock tick & memory telemetry
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.chatHistory,
+        JSON.stringify(messages.slice(-MAX_CHAT_HISTORY))
+      );
+    } catch {
+      // ignore
+    }
+  }, [messages]);
+
+  useEffect(() => {
+    try {
+      const payload: CodeStudioPersistence = {
+        current: codeStudio,
+        snippets: codeSnippets.slice(0, 15),
+      };
+      localStorage.setItem(STORAGE_KEYS.codeStudio, JSON.stringify(payload));
+    } catch {
+      // ignore
+    }
+  }, [codeStudio, codeSnippets]);
+
+  // Clock tick & browser memory fallback telemetry
   useEffect(() => {
     const timer = setInterval(() => {
       setNow(new Date());
@@ -214,9 +344,11 @@ export default function App() {
   const syncWeather = useCallback(async (city?: string) => {
     setWeatherLoading(true);
     try {
-      if (city) {
+      if (city && city.trim()) {
+        const cleanCity = city.trim();
+        setPrefs((prev) => ({ ...prev, defaultCity: cleanCity }));
         const res = await fetch(
-          `/api/weather?city=${encodeURIComponent(city)}`
+          `/api/weather?city=${encodeURIComponent(cleanCity)}`
         );
         if (!res.ok) throw new Error('Falha ao buscar clima da cidade.');
         const data = await parseWeatherSafe(res);
@@ -254,15 +386,16 @@ export default function App() {
         }
       }
     } catch {
-      // Keep previous weather if request fails
+      // Mantém dados climáticos anteriores em caso de falha
     } finally {
       setWeatherLoading(false);
     }
   }, []);
 
+  const bootCityRef = useRef(prefs.defaultCity);
   useEffect(() => {
     pingServerLatency();
-    syncWeather();
+    syncWeather(bootCityRef.current || undefined);
   }, [pingServerLatency, syncWeather]);
 
   // Notes helpers
@@ -289,7 +422,171 @@ export default function App() {
     setNotes((prev) => prev.filter((n) => n.id !== id));
   }, []);
 
-  // Handle client actions returned by Gemini function calling
+  // Code Studio snippets helpers
+  const upsertCodeSnippet = useCallback((studio: CodeStudioState) => {
+    const newItem: CodeSnippetItem = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: studio.title.trim() || 'jarvis_snippet.ts',
+      language: studio.language.trim() || 'typescript',
+      code: studio.code,
+      updatedAt: new Date().toISOString(),
+    };
+    setCodeSnippets((prev) => [
+      newItem,
+      ...prev.filter((s) => s.title !== newItem.title),
+    ].slice(0, 15));
+  }, []);
+
+  const handleSaveSnippet = useCallback(() => {
+    upsertCodeSnippet(codeStudio);
+    setTerminalLines((prev) => [
+      ...prev.slice(-30),
+      `[ESTÚDIO] Snippet salvo localmente: ${codeStudio.title}`,
+    ]);
+  }, [codeStudio, upsertCodeSnippet]);
+
+  const handleSelectSnippet = useCallback((snippet: CodeSnippetItem) => {
+    setCodeStudio({
+      title: snippet.title,
+      language: snippet.language,
+      code: snippet.code,
+    });
+  }, []);
+
+  const handleDeleteSnippet = useCallback((id: string) => {
+    setCodeSnippets((prev) => prev.filter((s) => s.id !== id));
+  }, []);
+
+  const handleClearLog = useCallback(() => {
+    setMessages([]);
+    try {
+      localStorage.removeItem(STORAGE_KEYS.chatHistory);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Ref-bridged sendMessage so voice hook always uses latest state
+  const sendMessageRef = useRef<
+    (
+      text: string,
+      image?: { base64: string; mimeType: string; preview: string }
+    ) => Promise<void>
+  >(async () => {});
+
+  const {
+    isListening,
+    isSpeaking,
+    audioLevel,
+    wakeStatus,
+    startListening,
+    stopListening,
+    speakText,
+    stopSpeaking,
+    playAlertChime,
+  } = useJarvisAudio((transcript) => {
+    sendMessageRef.current(transcript);
+  });
+
+  // Countdown tick for Timers & Alarms
+  const alertedTimersRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (timers.length === 0) return;
+
+    const interval = window.setInterval(() => {
+      const nowMs = Date.now();
+      const completed: HudTimerItem[] = [];
+
+      setTimers((prev) => {
+        const remaining: HudTimerItem[] = [];
+        for (const t of prev) {
+          const left = Math.max(0, Math.ceil((t.endsAt - nowMs) / 1000));
+          if (left <= 0) {
+            if (!alertedTimersRef.current.has(t.id)) {
+              alertedTimersRef.current.add(t.id);
+              completed.push(t);
+            }
+          } else {
+            remaining.push({ ...t, remainingSec: left });
+          }
+        }
+        return remaining;
+      });
+
+      if (completed.length > 0) {
+        playAlertChime();
+        for (const done of completed) {
+          const alertText = `Atenção, ${prefs.userName}: o cronômetro "${done.label}" foi concluído.`;
+          setMessages((prev) => [
+            ...prev.slice(-(MAX_CHAT_HISTORY - 1)),
+            {
+              id: `tmr-done-${done.id}`,
+              role: 'system',
+              text: alertText,
+              timestamp: formatShortTime(new Date()),
+            },
+          ]);
+          setTerminalLines((prev) => [
+            ...prev.slice(-30),
+            `[ALARME] ${alertText}`,
+          ]);
+          if (ttsEnabled) {
+            speakText(alertText);
+          }
+        }
+      }
+    }, 1000);
+
+    return () => window.clearInterval(interval);
+  }, [playAlertChime, prefs.userName, speakText, timers.length, ttsEnabled]);
+
+  const handleCancelTimer = useCallback((id: string) => {
+    setTimers((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  // Safe local allowlisted app launcher
+  const handleLaunchApp = useCallback(async (appId: LaunchableAppId) => {
+    try {
+      const res = await fetch('/api/system/launch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appId }),
+      });
+
+      const raw = await res.text();
+      const cleaned = raw.replace(/```json|```/g, '').trim();
+      let payload: { message?: string; error?: string } | null = null;
+      if (cleaned && !cleaned.startsWith('<')) {
+        try {
+          payload = JSON.parse(cleaned) as { message?: string; error?: string };
+        } catch {
+          payload = null;
+        }
+      }
+
+      const feedback = res.ok
+        ? payload?.message || `Comando de abertura enviado para ${appId}.`
+        : payload?.error || `Falha ao abrir aplicativo (${appId}).`;
+
+      setTerminalLines((prev) => [...prev.slice(-30), `[APP] ${feedback}`]);
+      setMessages((prev) => [
+        ...prev.slice(-(MAX_CHAT_HISTORY - 1)),
+        {
+          id: `app-${Date.now()}`,
+          role: 'system',
+          text: feedback,
+          timestamp: formatShortTime(new Date()),
+        },
+      ]);
+    } catch {
+      setTerminalLines((prev) => [
+        ...prev.slice(-30),
+        `[APP] Falha na requisição de execução para ${appId}.`,
+      ]);
+    }
+  }, []);
+
+  // Handle client actions returned by Gemini Multi-Action Pipeline
   const applyClientActions = useCallback(
     (
       actions: HudClientAction[]
@@ -355,48 +652,83 @@ export default function App() {
           const mode = String(p.mode || 'normal');
           if (mode === 'stealth') setStealthMode(true);
           if (mode === 'normal') setStealthMode(false);
-          if (mode === 'clear_log') setMessages([]);
-          if (mode === 'mute_tts') setTtsEnabled(false);
-          if (mode === 'unmute_tts') setTtsEnabled(true);
+          if (mode === 'clear_log') handleClearLog();
+          if (mode === 'mute_tts') {
+            stopSpeaking();
+            setPrefs((prev) => ({ ...prev, ttsEnabled: false }));
+          }
+          if (mode === 'unmute_tts') {
+            setPrefs((prev) => ({ ...prev, ttsEnabled: true }));
+          }
           if (mode === 'diagnostics') {
             pingServerLatency();
-            syncWeather();
+            syncWeather(prefs.defaultCity || undefined);
             setActiveModule('system_terminal');
           }
         } else if (act.type === 'write_to_code_studio') {
-          setCodeStudio({
+          const nextStudio: CodeStudioState = {
             title: String(p.title || 'jarvis_script.ts'),
             language: String(p.language || 'typescript'),
             code: String(p.code || ''),
-          });
+          };
+          setCodeStudio(nextStudio);
+          upsertCodeSnippet(nextStudio);
           setActiveModule('code_studio');
+        } else if (act.type === 'set_timer') {
+          const durationSec = Math.max(
+            5,
+            Math.min(86400, Math.round(Number(p.durationSec || 60)))
+          );
+          const label = String(p.label || 'Cronômetro Tático');
+          const id = `tmr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+          setTimers((prev) => [
+            ...prev,
+            {
+              id,
+              label,
+              durationSec,
+              remainingSec: durationSec,
+              endsAt: Date.now() + durationSec * 1000,
+            },
+          ]);
+        } else if (act.type === 'launch_app') {
+          const msg = typeof p.message === 'string' ? p.message : '';
+          if (msg) {
+            setTerminalLines((prev) => [...prev.slice(-30), `[APP] ${msg}`]);
+          }
+        } else if (act.type === 'update_prefs') {
+          const nextUserName =
+            typeof p.userName === 'string' && p.userName.trim()
+              ? p.userName.trim()
+              : undefined;
+          const nextDefaultCity =
+            typeof p.defaultCity === 'string' && p.defaultCity.trim()
+              ? p.defaultCity.trim()
+              : undefined;
+
+          setPrefs((prev) => ({
+            ...prev,
+            userName: nextUserName ?? prev.userName,
+            defaultCity: nextDefaultCity ?? prev.defaultCity,
+          }));
+          if (nextDefaultCity) {
+            syncWeather(nextDefaultCity);
+          }
         }
       }
 
       return quickLinkAction;
     },
-    [addNoteItem, pingServerLatency, syncWeather]
+    [
+      addNoteItem,
+      handleClearLog,
+      pingServerLatency,
+      prefs.defaultCity,
+      stopSpeaking,
+      syncWeather,
+      upsertCodeSnippet,
+    ]
   );
-
-  // Ref-bridged sendMessage so voice hook always uses latest state
-  const sendMessageRef = React.useRef<
-    (
-      text: string,
-      image?: { base64: string; mimeType: string; preview: string }
-    ) => Promise<void>
-  >(async () => {});
-
-  const {
-    isListening,
-    isSpeaking,
-    audioLevel,
-    startListening,
-    stopListening,
-    speakText,
-    stopSpeaking,
-  } = useJarvisAudio((transcript) => {
-    sendMessageRef.current(transcript);
-  });
 
   const handleSendMessage = useCallback(
     async (
@@ -414,7 +746,7 @@ export default function App() {
         imagePreview: image?.preview,
       };
 
-      setMessages((prev) => [...prev, userMsg]);
+      setMessages((prev) => [...prev, userMsg].slice(-MAX_CHAT_HISTORY));
       setIsProcessing(true);
       setErrorBanner(null);
 
@@ -427,6 +759,11 @@ export default function App() {
             text: m.text,
           }));
 
+        const pendingTasks = notes
+          .filter((n) => !n.completed)
+          .slice(0, 8)
+          .map((n) => n.text);
+
         const res = await fetch('/api/jarvis/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -436,10 +773,15 @@ export default function App() {
             imageBase64: image?.base64,
             imageMimeType: image?.mimeType,
             currentContext: {
-              userName: 'Senhor',
+              userName: prefs.userName,
+              defaultCity: prefs.defaultCity,
+              use24Hour: prefs.use24Hour,
+              ttsEnabled: prefs.ttsEnabled,
               weather: weather ?? undefined,
               stealthMode,
-              tasksCount: notes.filter((n) => !n.completed).length,
+              tasksCount: pendingTasks.length,
+              pendingTasks,
+              activeTimersCount: timers.length,
             },
           }),
         });
@@ -465,7 +807,8 @@ export default function App() {
             data?.error ||
             (looksLikeHtml
               ? `O servidor retornou uma resposta inesperada (HTTP ${res.status}). Verifique se o backend está ativo.`
-              : cleanedBody || `Erro na comunicação com o núcleo Gemini (HTTP ${res.status}).`);
+              : cleanedBody ||
+                `Erro na comunicação com o núcleo Gemini (HTTP ${res.status}).`);
           throw new Error(errText);
         }
 
@@ -473,7 +816,7 @@ export default function App() {
           data?.reply?.trim() ||
           (!looksLikeHtml && cleanedBody
             ? cleanedBody
-            : 'Diretiva processada nos sistemas centrais do HUD, Senhor.');
+            : `Diretiva processada nos sistemas centrais do HUD, ${prefs.userName}.`);
 
         if (typeof data?.latencyMs === 'number') {
           setLatencyMs(data.latencyMs);
@@ -488,9 +831,13 @@ export default function App() {
           timestamp: formatShortTime(new Date()),
           groundingLinks: data?.groundingLinks,
           quickLinkAction,
+          executedActions:
+            data?.executedActions && data.executedActions.length > 0
+              ? data.executedActions
+              : undefined,
         };
 
-        setMessages((prev) => [...prev, jarvisMsg]);
+        setMessages((prev) => [...prev, jarvisMsg].slice(-MAX_CHAT_HISTORY));
         setTerminalLines((prev) => [
           ...prev.slice(-30),
           `> ${trimmed}`,
@@ -514,8 +861,13 @@ export default function App() {
       applyClientActions,
       messages,
       notes,
+      prefs.defaultCity,
+      prefs.ttsEnabled,
+      prefs.use24Hour,
+      prefs.userName,
       speakText,
       stealthMode,
+      timers.length,
       ttsEnabled,
       weather,
     ]
@@ -523,23 +875,38 @@ export default function App() {
 
   sendMessageRef.current = handleSendMessage;
 
+  // Clique no reator ou botão de microfone: executa Barge-In imediato se estiver falando
   const handleToggleListen = useCallback(() => {
+    if (isSpeaking) {
+      stopSpeaking();
+      if (!isListening) {
+        startListening(voiceLiveMode, voiceLiveMode);
+      }
+      return;
+    }
+
     if (isListening) {
       setVoiceLiveMode(false);
       stopListening();
     } else {
-      stopSpeaking();
-      startListening(voiceLiveMode);
+      startListening(voiceLiveMode, voiceLiveMode);
     }
-  }, [isListening, startListening, stopListening, stopSpeaking, voiceLiveMode]);
+  }, [
+    isListening,
+    isSpeaking,
+    startListening,
+    stopListening,
+    stopSpeaking,
+    voiceLiveMode,
+  ]);
 
   const handleRunDiagnostics = useCallback(async () => {
     await pingServerLatency();
-    await syncWeather();
-    const report = `DIAGNÓSTICO COMPLETO: Rede=${isOnline ? 'ONLINE' : 'OFFLINE'} | Bateria=${batteryLevel}% | Clima=${weather ? `${weather.temperatureC}°C ${weather.condition}` : 'SYNC'} | Notas=${notes.length}`;
+    await syncWeather(prefs.defaultCity || undefined);
+    const report = `DIAGNÓSTICO COMPLETO: Rede=${isOnline ? 'ONLINE' : 'OFFLINE'} | Bateria=${batteryLevel}% | Clima=${weather ? `${weather.temperatureC}°C ${weather.condition}` : 'SYNC'} | Notas=${notes.length} | Timers=${timers.length}`;
     setTerminalLines((prev) => [...prev.slice(-30), report]);
     setMessages((prev) => [
-      ...prev,
+      ...prev.slice(-(MAX_CHAT_HISTORY - 1)),
       {
         id: `sys-${Date.now()}`,
         role: 'system',
@@ -547,7 +914,16 @@ export default function App() {
         timestamp: formatShortTime(new Date()),
       },
     ]);
-  }, [batteryLevel, isOnline, notes.length, pingServerLatency, syncWeather, weather]);
+  }, [
+    batteryLevel,
+    isOnline,
+    notes.length,
+    pingServerLatency,
+    prefs.defaultCity,
+    syncWeather,
+    timers.length,
+    weather,
+  ]);
 
   const handleRunTerminalCommand = useCallback(
     async (cmd: string) => {
@@ -557,7 +933,7 @@ export default function App() {
       if (lower === 'help') {
         setTerminalLines((prev) => [
           ...prev,
-          'Comandos locais: help | scan | stealth | normal | clear | weather <cidade> | open <code_studio|notes_tasks|data_analyzer|vision_cam>',
+          'Comandos locais: help | scan | stealth | normal | clear | weather <cidade> | timer <seg> [rótulo] | launch <browser|terminal|code_editor|calculator|file_manager> | open <code_studio|notes_tasks|data_analyzer|vision_cam>',
           'Qualquer outro texto é encaminhado diretamente à inteligência do J.A.R.V.I.S.',
         ]);
         return;
@@ -589,6 +965,24 @@ export default function App() {
         ]);
         return;
       }
+      if (lower.startsWith('timer ')) {
+        const parts = cmd.slice(6).trim().split(/\s+/);
+        const secs = Math.max(5, Math.min(86400, Number(parts[0]) || 60));
+        const label = parts.slice(1).join(' ') || 'Timer Terminal';
+        applyClientActions([
+          { type: 'set_timer', payload: { durationSec: secs, label } },
+        ]);
+        setTerminalLines((prev) => [
+          ...prev,
+          `Timer iniciado: ${label} (${secs}s)`,
+        ]);
+        return;
+      }
+      if (lower.startsWith('launch ')) {
+        const rawApp = lower.slice(7).trim() as LaunchableAppId;
+        await handleLaunchApp(rawApp);
+        return;
+      }
       if (lower.startsWith('open ')) {
         const mod = lower.slice(5).trim() as HudModuleId;
         setActiveModule(mod);
@@ -597,7 +991,13 @@ export default function App() {
 
       await handleSendMessage(cmd);
     },
-    [handleRunDiagnostics, handleSendMessage, syncWeather]
+    [
+      applyClientActions,
+      handleLaunchApp,
+      handleRunDiagnostics,
+      handleSendMessage,
+      syncWeather,
+    ]
   );
 
   // 24 Interactive Trapezoid Commands around the Arc Reactor
@@ -607,7 +1007,7 @@ export default function App() {
         id: 'voice_live',
         label: 'VOZ AO VIVO',
         shortLabel: 'VOZ',
-        description: 'Alternar escuta contínua por voz',
+        description: 'Escuta contínua com palavra de ativação "Jarvis"',
         active: voiceLiveMode || isListening,
       },
       {
@@ -776,7 +1176,10 @@ export default function App() {
           setVoiceLiveMode(next);
           if (next) {
             stopSpeaking();
-            startListening(true);
+            if (isListening) {
+              stopListening();
+            }
+            startListening(true, true);
           } else {
             stopListening();
           }
@@ -794,14 +1197,14 @@ export default function App() {
           setStealthMode((prev) => !prev);
           break;
         case 'clear_log':
-          setMessages([]);
+          handleClearLog();
           break;
         case 'diagnostics':
           handleRunDiagnostics();
           setActiveModule('system_terminal');
           break;
         case 'weather_sync':
-          syncWeather();
+          syncWeather(prefs.defaultCity || undefined);
           break;
         case 'vision_cam':
           setActiveModule('vision_cam');
@@ -820,7 +1223,7 @@ export default function App() {
           break;
         case 'tts_toggle':
           if (ttsEnabled) stopSpeaking();
-          setTtsEnabled((prev) => !prev);
+          setPrefs((prev) => ({ ...prev, ttsEnabled: !prev.ttsEnabled }));
           break;
         case 'briefing':
           handleSendMessage(
@@ -833,7 +1236,7 @@ export default function App() {
           );
           break;
         case 'time_sync':
-          setUse24Hour((prev) => !prev);
+          setPrefs((prev) => ({ ...prev, use24Hour: !prev.use24Hour }));
           break;
         case 'cat_docs':
           setActiveCategory('Documentos');
@@ -866,9 +1269,12 @@ export default function App() {
       }
     },
     [
+      handleClearLog,
       handleRunDiagnostics,
       handleRunTerminalCommand,
       handleSendMessage,
+      isListening,
+      prefs.defaultCity,
       startListening,
       stopListening,
       stopSpeaking,
@@ -887,7 +1293,10 @@ export default function App() {
         : 'idle';
 
   const contextCount = messages.length;
-  const contextPercent = Math.min(100, Math.round((contextCount / 30) * 100));
+  const contextPercent = Math.min(
+    100,
+    Math.round((contextCount / MAX_CHAT_HISTORY) * 100)
+  );
 
   return (
     <div
@@ -915,7 +1324,9 @@ export default function App() {
         <LeftTelemetryPanel
           now={now}
           use24Hour={use24Hour}
-          onToggle24Hour={() => setUse24Hour((prev) => !prev)}
+          onToggle24Hour={() =>
+            setPrefs((prev) => ({ ...prev, use24Hour: !prev.use24Hour }))
+          }
           memoryPercent={memoryPercent}
           memoryDetail={memoryDetail}
           contextPercent={contextPercent}
@@ -933,6 +1344,7 @@ export default function App() {
           now={now}
           use24Hour={use24Hour}
           reactorState={reactorState}
+          wakeStatus={wakeStatus}
           audioLevel={audioLevel}
           interactionCount={messages.filter((m) => m.role === 'user').length}
           commands={trapezoidCommands}
@@ -948,12 +1360,15 @@ export default function App() {
           highlightedLinkId={highlightedLinkId}
           weather={weather}
           weatherLoading={weatherLoading}
-          onRefreshWeather={syncWeather}
+          onRefreshWeather={(city) =>
+            syncWeather(city || prefs.defaultCity || undefined)
+          }
           onOpenModule={(mod) => setActiveModule(mod)}
           onOpenCategory={(cat) => {
             setActiveCategory(cat);
             setActiveModule('workspace_dir');
           }}
+          onLaunchApp={handleLaunchApp}
           stealthMode={stealthMode}
         />
       </main>
@@ -962,16 +1377,19 @@ export default function App() {
       <div className="mt-3">
         <TacticalConsole
           messages={messages}
+          timers={timers}
+          onCancelTimer={handleCancelTimer}
           reactorState={reactorState}
+          wakeStatus={wakeStatus}
           ttsEnabled={ttsEnabled}
           onToggleTts={() => {
             if (ttsEnabled) stopSpeaking();
-            setTtsEnabled((prev) => !prev);
+            setPrefs((prev) => ({ ...prev, ttsEnabled: !prev.ttsEnabled }));
           }}
           isListening={isListening}
           onToggleListen={handleToggleListen}
           onSendMessage={(txt) => handleSendMessage(txt)}
-          onClearLog={() => setMessages([])}
+          onClearLog={handleClearLog}
           stealthMode={stealthMode}
           errorBanner={errorBanner}
           onDismissError={() => setErrorBanner(null)}
@@ -984,7 +1402,12 @@ export default function App() {
         activeCategory={activeCategory}
         onClose={() => setActiveModule(null)}
         codeStudio={codeStudio}
+        codeSnippets={codeSnippets}
         onUpdateCodeStudio={setCodeStudio}
+        onSaveSnippet={handleSaveSnippet}
+        onSelectSnippet={handleSelectSnippet}
+        onDeleteSnippet={handleDeleteSnippet}
+        onLaunchApp={handleLaunchApp}
         notes={notes}
         onAddNote={addNoteItem}
         onToggleNote={toggleNoteItem}

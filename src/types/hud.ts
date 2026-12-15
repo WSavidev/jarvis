@@ -14,6 +14,13 @@ export type WorkspaceCategory =
   | 'Downloads'
   | 'Imagens';
 
+export type LaunchableAppId =
+  | 'browser'
+  | 'terminal'
+  | 'code_editor'
+  | 'calculator'
+  | 'file_manager';
+
 export interface WeatherData {
   temperatureC: number;
   apparentTempC: number;
@@ -48,6 +55,44 @@ export interface CodeStudioState {
   code: string;
 }
 
+export interface CodeSnippetItem {
+  id: string;
+  title: string;
+  language: string;
+  code: string;
+  updatedAt: string;
+}
+
+export interface CodeStudioPersistence {
+  current: CodeStudioState;
+  snippets: CodeSnippetItem[];
+}
+
+export interface HudTimerItem {
+  id: string;
+  label: string;
+  durationSec: number;
+  remainingSec: number;
+  endsAt: number;
+}
+
+export interface HudPrefs {
+  defaultCity: string;
+  use24Hour: boolean;
+  ttsEnabled: boolean;
+  userName: string;
+}
+
+export interface SystemTelemetry {
+  cpuPercent: number;
+  memUsedGb: number;
+  memTotalGb: number;
+  memPercent: number;
+  uptimeSec: number;
+  platform: string;
+  hostname: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'jarvis' | 'system';
@@ -55,6 +100,7 @@ export interface ChatMessage {
   timestamp: string;
   groundingLinks?: GroundingLink[];
   quickLinkAction?: QuickLinkAction;
+  executedActions?: string[];
   imagePreview?: string;
 }
 
@@ -65,13 +111,19 @@ export interface HudClientAction {
     | 'open_hud_module'
     | 'manage_notes_tasks'
     | 'set_hud_mode'
-    | 'write_to_code_studio';
+    | 'write_to_code_studio'
+    | 'set_timer'
+    | 'launch_app'
+    | 'update_prefs';
   payload: Record<string, unknown>;
 }
 
 export interface JarvisChatResponse {
   reply: string;
+  action?: string;
+  status?: string;
   clientActions: HudClientAction[];
+  executedActions?: string[];
   groundingLinks: GroundingLink[];
   latencyMs: number;
   weatherUpdate?: WeatherData;

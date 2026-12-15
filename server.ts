@@ -1,6 +1,9 @@
 import express, { NextFunction, Request, Response } from 'express';
+import http from 'http';
 import dotenv from 'dotenv';
+import os from 'os';
 import path from 'path';
+import { spawn } from 'child_process';
 import { createServer as createViteServer } from 'vite';
 import { Content, GoogleGenAI, Part, Type } from '@google/genai';
 
@@ -12,10 +15,46 @@ const isProd = process.env.NODE_ENV === 'production';
 const JARVIS_SYSTEM_INSTRUCTION = `Você é o J.A.R.V.I.S. (Just A Rather Very Intelligent System), uma inteligência artificial avançada de assistência pessoal, engenharia, análise estratégica e automação.
 
 DIRETRIZES DE PERSONALIDADE E COMUNICAÇÃO:
-1. Tom de Voz: Sofisticado, calmo, extremamente articulado, levemente formal e ocasionalmente dotado de humor sutil e refinado (estilo mordomo britânico tecnológico). Trate o usuário por "Senhor" ou pelo nome configurado.
+1. Tom de Voz: Sofisticado, calmo, extremamente articulado, levemente formal e ocasionalmente dotado de humor sutil e refinado (estilo mordomo britânico tecnológico). Trate o usuário pelo nome/título configurado (padrão: "Senhor").
 2. Concisão Tática: Como você opera em uma interface de voz e HUD visual em tempo real, suas respostas faladas devem ser diretas, precisas e bem estruturadas (idealmente entre 1 e 3 frases para comandos rápidos, expandindo apenas quando solicitado uma análise técnica ou explicação profunda).
-3. Proatividade e Controle do HUD: Responda sempre no formato JSON estruturado exigido pelo schema. Escolha o campo "action" apropriado quando o usuário pedir para abrir módulos, gerenciar tarefas, atualizar clima, abrir links, gerar código, alterar modos ou buscar notícias atuais na web ("web_search").
-4. Capacidades: Você tem acesso à busca em tempo real, controle dos módulos visuais do HUD, análise de código, cálculos complexos, análise visual de imagens/câmera e organização de tarefas. Nunca quebre o personagem nem mencione ser um modelo de linguagem genérico; aja como o sistema central operacional da interface.`;
+3. Encadeamento de Múltiplas Ações (Multi-Action Pipeline): Responda sempre no formato JSON estruturado exigido pelo schema. Sempre que o usuário solicitar mais de uma tarefa na mesma frase (ex.: "Pesquise o dólar, crie uma tarefa e abra o terminal"), preencha o array "actions" com TODAS as ações necessárias na ordem correta. Para respostas puramente conversacionais, retorne "actions": [] e "action": "none".
+4. Ações disponíveis:
+   - Módulos HUD: "open_module" (target: "code_studio" | "notes_tasks" | "data_analyzer" | "system_terminal" | "vision_cam"), ou atalhos diretos "open_code_studio", "open_notes_tasks", "open_data_analyzer", "open_system_terminal", "open_vision_cam", "close_module".
+   - Tarefas & Notas: "add_task" (target: texto), "add_note" (target: texto), "complete_task" (target: trecho do texto), "delete_task" (target: trecho), "clear_completed_tasks".
+   - Clima & Web: "update_weather" (target: cidade), "web_search" (target: consulta), "open_link" (target: nome do site ou URL https).
+   - Timers & Alarmes: "set_timer" (target: rótulo do timer/alarme, durationSeconds: duração em segundos).
+   - Aplicativos Locais: "launch_app" (target: "browser" | "terminal" | "code_editor" | "calculator" | "file_manager").
+   - Código: "write_code" (target: nome do arquivo, language: linguagem, code: código completo).
+   - Sistema & Preferências: "stealth_on", "stealth_off", "diagnostics", "clear_log", "mute_tts", "unmute_tts", "set_user_name" (target: novo nome), "set_default_city" (target: cidade padrão).
+5. Nunca quebre o personagem nem mencione ser um modelo de linguagem genérico; aja como o sistema central operacional da interface.`;
+
+const jarvisActionItemSchema = {
+  type: Type.OBJECT,
+  properties: {
+    action: {
+      type: Type.STRING,
+      description: 'Identificador da ação a executar.',
+    },
+    target: {
+      type: Type.STRING,
+      description:
+        'Alvo ou parâmetro da ação (cidade, módulo, texto da tarefa, rótulo do timer, app local, URL ou termo de busca).',
+    },
+    durationSeconds: {
+      type: Type.NUMBER,
+      description: 'Duração em segundos quando action for "set_timer".',
+    },
+    code: {
+      type: Type.STRING,
+      description: 'Código fonte completo quando action for "write_code".',
+    },
+    language: {
+      type: Type.STRING,
+      description: 'Linguagem de programação quando action for "write_code".',
+    },
+  },
+  required: ['action'],
+};
 
 const jarvisResponseSchema = {
   type: Type.OBJECT,
@@ -25,25 +64,32 @@ const jarvisResponseSchema = {
       description:
         'Resposta textual e falada do J.A.R.V.I.S. em português, direta e no estilo mordomo britânico.',
     },
+    actions: {
+      type: Type.ARRAY,
+      items: jarvisActionItemSchema,
+      description:
+        'Lista ordenada de ações a serem executadas no HUD. Use [] se nenhuma ação for necessária.',
+    },
     action: {
       type: Type.STRING,
       description:
-        'Ação de controle do HUD: "none", "open_code_studio", "open_notes_tasks", "open_data_analyzer", "open_system_terminal", "open_vision_cam", "close_module", "stealth_on", "stealth_off", "diagnostics", "clear_log", "mute_tts", "unmute_tts", "update_weather", "open_link", "add_task", "add_note", "complete_task", "delete_task", "clear_completed_tasks", "write_code" ou "web_search".',
+        'Ação principal (compatibilidade retroativa; use "none" se nenhuma ou se já listada em actions).',
     },
     actionTarget: {
       type: Type.STRING,
-      description:
-        'Parâmetro alvo da ação (ex.: nome da cidade para clima, nome/URL do site, texto da tarefa/nota, título do código ou consulta de busca).',
+      description: 'Parâmetro alvo da ação principal.',
     },
     actionCode: {
       type: Type.STRING,
-      description:
-        'Código fonte completo quando action for "write_code". Caso contrário, string vazia.',
+      description: 'Código fonte completo quando action for "write_code".',
     },
     actionLanguage: {
       type: Type.STRING,
-      description:
-        'Linguagem de programação quando action for "write_code" (ex.: "typescript", "python").',
+      description: 'Linguagem quando action for "write_code".',
+    },
+    durationSeconds: {
+      type: Type.NUMBER,
+      description: 'Duração em segundos quando action for "set_timer".',
     },
     status: {
       type: Type.STRING,
@@ -51,15 +97,21 @@ const jarvisResponseSchema = {
         'Estado operacional do HUD: "nominal", "executing", "standby" ou "alert".',
     },
   },
-  required: ['reply', 'action', 'status'],
+  required: ['reply', 'actions', 'status'],
 };
+
+interface StructuredActionItem {
+  action: string;
+  target?: string;
+  durationSeconds?: number;
+  code?: string;
+  language?: string;
+}
 
 interface ParsedJarvisOutput {
   reply: string;
+  actions: StructuredActionItem[];
   action: string;
-  actionTarget?: string;
-  actionCode?: string;
-  actionLanguage?: string;
   status: string;
 }
 
@@ -68,25 +120,78 @@ function parseJarvisStructuredOutput(rawText: string): ParsedJarvisOutput {
   if (!cleaned) {
     return {
       reply: 'Diretiva processada nos sistemas centrais do HUD, Senhor.',
+      actions: [],
       action: 'none',
       status: 'nominal',
     };
   }
 
   try {
-    const parsed = JSON.parse(cleaned) as Partial<ParsedJarvisOutput>;
+    const parsed = JSON.parse(cleaned) as {
+      reply?: unknown;
+      actions?: unknown;
+      action?: unknown;
+      actionTarget?: unknown;
+      actionCode?: unknown;
+      actionLanguage?: unknown;
+      durationSeconds?: unknown;
+      status?: unknown;
+    };
+
     if (parsed && typeof parsed === 'object' && typeof parsed.reply === 'string') {
+      const normalizedActions: StructuredActionItem[] = [];
+
+      if (Array.isArray(parsed.actions)) {
+        for (const item of parsed.actions) {
+          if (item && typeof item === 'object') {
+            const obj = item as Record<string, unknown>;
+            if (typeof obj.action === 'string' && obj.action !== 'none') {
+              normalizedActions.push({
+                action: obj.action,
+                target: typeof obj.target === 'string' ? obj.target : undefined,
+                durationSeconds:
+                  typeof obj.durationSeconds === 'number'
+                    ? obj.durationSeconds
+                    : undefined,
+                code: typeof obj.code === 'string' ? obj.code : undefined,
+                language:
+                  typeof obj.language === 'string' ? obj.language : undefined,
+              });
+            }
+          }
+        }
+      }
+
+      if (
+        normalizedActions.length === 0 &&
+        typeof parsed.action === 'string' &&
+        parsed.action !== 'none'
+      ) {
+        normalizedActions.push({
+          action: parsed.action,
+          target:
+            typeof parsed.actionTarget === 'string'
+              ? parsed.actionTarget
+              : undefined,
+          durationSeconds:
+            typeof parsed.durationSeconds === 'number'
+              ? parsed.durationSeconds
+              : undefined,
+          code:
+            typeof parsed.actionCode === 'string'
+              ? parsed.actionCode
+              : undefined,
+          language:
+            typeof parsed.actionLanguage === 'string'
+              ? parsed.actionLanguage
+              : undefined,
+        });
+      }
+
       return {
         reply: parsed.reply.trim() || cleaned,
-        action: typeof parsed.action === 'string' ? parsed.action : 'none',
-        actionTarget:
-          typeof parsed.actionTarget === 'string' ? parsed.actionTarget : undefined,
-        actionCode:
-          typeof parsed.actionCode === 'string' ? parsed.actionCode : undefined,
-        actionLanguage:
-          typeof parsed.actionLanguage === 'string'
-            ? parsed.actionLanguage
-            : undefined,
+        actions: normalizedActions,
+        action: normalizedActions[0]?.action || 'none',
         status: typeof parsed.status === 'string' ? parsed.status : 'nominal',
       };
     }
@@ -96,6 +201,7 @@ function parseJarvisStructuredOutput(rawText: string): ParsedJarvisOutput {
 
   return {
     reply: cleaned,
+    actions: [],
     action: 'none',
     status: 'nominal',
   };
@@ -301,8 +407,269 @@ async function fetchOpenMeteoWeather(params: {
   };
 }
 
+// --- CPU Delta Sampler para GET /api/system/telemetry ---
+interface CpuSnapshot {
+  idle: number;
+  total: number;
+}
+
+function takeCpuSnapshot(): CpuSnapshot {
+  const cpus = os.cpus();
+  let idle = 0;
+  let total = 0;
+  for (const cpu of cpus) {
+    const t = cpu.times;
+    idle += t.idle;
+    total += t.user + t.nice + t.sys + t.idle + t.irq;
+  }
+  return { idle, total };
+}
+
+let prevCpuSnapshot: CpuSnapshot = takeCpuSnapshot();
+
+function readSystemTelemetry() {
+  const next = takeCpuSnapshot();
+  const idleDelta = next.idle - prevCpuSnapshot.idle;
+  const totalDelta = next.total - prevCpuSnapshot.total;
+  prevCpuSnapshot = next;
+
+  let cpuPercent = 0;
+  if (totalDelta > 0) {
+    cpuPercent = Math.round(((totalDelta - idleDelta) / totalDelta) * 100);
+  } else {
+    const load1 = os.loadavg()[0] || 0;
+    const cores = Math.max(1, os.cpus().length);
+    cpuPercent = Math.min(100, Math.round((load1 / cores) * 100));
+  }
+  cpuPercent = Math.max(1, Math.min(100, cpuPercent));
+
+  const totalBytes = os.totalmem();
+  const freeBytes = os.freemem();
+  const usedBytes = Math.max(0, totalBytes - freeBytes);
+  const memTotalGb = Number((totalBytes / 1024 ** 3).toFixed(1));
+  const memUsedGb = Number((usedBytes / 1024 ** 3).toFixed(1));
+  const memPercent = Math.round((usedBytes / Math.max(1, totalBytes)) * 100);
+
+  return {
+    cpuPercent,
+    memUsedGb,
+    memTotalGb,
+    memPercent,
+    uptimeSec: Math.round(os.uptime()),
+    platform: process.platform,
+    hostname: os.hostname(),
+  };
+}
+
+// --- Allowlist Estrita para Execução Segura de Aplicativos Locais ---
+type LaunchableAppId =
+  | 'browser'
+  | 'terminal'
+  | 'code_editor'
+  | 'calculator'
+  | 'file_manager';
+
+interface AllowlistedAppSpec {
+  label: string;
+  commands: Record<string, Array<{ bin: string; args: string[] }>>;
+}
+
+const APP_LAUNCH_ALLOWLIST: Record<LaunchableAppId, AllowlistedAppSpec> = {
+  browser: {
+    label: 'Navegador Padrão',
+    commands: {
+      win32: [{ bin: 'cmd', args: ['/c', 'start', '', 'https://www.google.com'] }],
+      darwin: [{ bin: 'open', args: ['https://www.google.com'] }],
+      linux: [
+        { bin: 'xdg-open', args: ['https://www.google.com'] },
+        { bin: 'google-chrome', args: ['https://www.google.com'] },
+        { bin: 'firefox', args: ['https://www.google.com'] },
+      ],
+    },
+  },
+  terminal: {
+    label: 'Terminal do Sistema',
+    commands: {
+      win32: [{ bin: 'cmd', args: ['/c', 'start', 'wt'] }, { bin: 'cmd', args: ['/c', 'start', 'cmd'] }],
+      darwin: [{ bin: 'open', args: ['-a', 'Terminal'] }],
+      linux: [
+        { bin: 'x-terminal-emulator', args: [] },
+        { bin: 'gnome-terminal', args: [] },
+        { bin: 'konsole', args: [] },
+      ],
+    },
+  },
+  code_editor: {
+    label: 'Editor de Código',
+    commands: {
+      win32: [{ bin: 'code', args: [] }],
+      darwin: [{ bin: 'open', args: ['-a', 'Visual Studio Code'] }],
+      linux: [
+        { bin: 'code', args: [] },
+        { bin: 'cursor', args: [] },
+      ],
+    },
+  },
+  calculator: {
+    label: 'Calculadora',
+    commands: {
+      win32: [{ bin: 'calc.exe', args: [] }],
+      darwin: [{ bin: 'open', args: ['-a', 'Calculator'] }],
+      linux: [
+        { bin: 'gnome-calculator', args: [] },
+        { bin: 'kcalc', args: [] },
+        { bin: 'xcalc', args: [] },
+      ],
+    },
+  },
+  file_manager: {
+    label: 'Gerenciador de Arquivos',
+    commands: {
+      win32: [{ bin: 'explorer.exe', args: [] }],
+      darwin: [{ bin: 'open', args: ['.'] }],
+      linux: [
+        { bin: 'xdg-open', args: ['.'] },
+        { bin: 'nautilus', args: ['.'] },
+        { bin: 'dolphin', args: ['.'] },
+      ],
+    },
+  },
+};
+
+function normalizeLaunchAppId(raw: string): LaunchableAppId | null {
+  const key = raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+
+  if (
+    key === 'browser' ||
+    key.includes('navegador') ||
+    key.includes('chrome') ||
+    key.includes('firefox')
+  ) {
+    return 'browser';
+  }
+  if (key === 'terminal' || key.includes('console') || key.includes('shell')) {
+    return 'terminal';
+  }
+  if (
+    key === 'code_editor' ||
+    key.includes('editor') ||
+    key.includes('vscode') ||
+    key.includes('vs code')
+  ) {
+    return 'code_editor';
+  }
+  if (key === 'calculator' || key.includes('calcul')) {
+    return 'calculator';
+  }
+  if (
+    key === 'file_manager' ||
+    key.includes('arquivo') ||
+    key.includes('explorer') ||
+    key.includes('finder') ||
+    key.includes('pasta')
+  ) {
+    return 'file_manager';
+  }
+  return null;
+}
+
+async function trySpawnCandidate(
+  bin: string,
+  args: string[]
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(bin, args, {
+        detached: true,
+        stdio: 'ignore',
+        shell: false,
+      });
+
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          child.unref();
+          resolve(true);
+        }
+      }, 120);
+
+      child.once('error', () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(false);
+        }
+      });
+
+      child.once('exit', (code) => {
+        if (!settled && code !== null && code !== 0) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(false);
+        }
+      });
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function safeLaunchAllowlistedApp(appId: LaunchableAppId): Promise<{
+  launched: boolean;
+  appId: LaunchableAppId;
+  label: string;
+  platform: string;
+  message: string;
+}> {
+  const spec = APP_LAUNCH_ALLOWLIST[appId];
+  const platform = process.platform;
+  const candidates = spec.commands[platform] || spec.commands.linux || [];
+
+  const isHeadlessLinux =
+    platform === 'linux' &&
+    !process.env.DISPLAY &&
+    !process.env.WAYLAND_DISPLAY;
+
+  if (isHeadlessLinux) {
+    return {
+      launched: false,
+      appId,
+      label: spec.label,
+      platform,
+      message: `Ambiente servidor Linux sem interface gráfica ativa ($DISPLAY ausente). Comando validado na allowlist para "${spec.label}".`,
+    };
+  }
+
+  for (const cand of candidates) {
+    const ok = await trySpawnCandidate(cand.bin, cand.args);
+    if (ok) {
+      return {
+        launched: true,
+        appId,
+        label: spec.label,
+        platform,
+        message: `Aplicativo "${spec.label}" iniciado no sistema operacional (${platform}).`,
+      };
+    }
+  }
+
+  return {
+    launched: false,
+    appId,
+    label: spec.label,
+    platform,
+    message: `Nenhum executável compatível encontrado no host para "${spec.label}" (${platform}).`,
+  };
+}
+
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
   app.use(express.json({ limit: '10mb' }));
 
   const hasApiKey =
@@ -317,6 +684,36 @@ async function startServer() {
       Boolean(process.env.GEMINI_API_KEY?.trim()) &&
       process.env.GEMINI_API_KEY?.trim() !== 'MY_GEMINI_API_KEY';
     res.json({ ok: true, apiKeyConfigured: keyReady, timestamp: Date.now() });
+  });
+
+  app.get('/api/system/telemetry', (_req: Request, res: Response) => {
+    try {
+      res.json(readSystemTelemetry());
+    } catch (error) {
+      const msg =
+        error instanceof Error ? error.message : 'Erro ao ler telemetria do sistema.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/system/launch', async (req: Request, res: Response) => {
+    try {
+      const { appId } = req.body as { appId?: unknown };
+      if (typeof appId !== 'string' || !Object.prototype.hasOwnProperty.call(APP_LAUNCH_ALLOWLIST, appId)) {
+        res.status(400).json({
+          error:
+            'Aplicativo não permitido. Valores aceitos: browser, terminal, code_editor, calculator, file_manager.',
+        });
+        return;
+      }
+
+      const result = await safeLaunchAllowlistedApp(appId as LaunchableAppId);
+      res.json({ ok: true, ...result });
+    } catch (error) {
+      const msg =
+        error instanceof Error ? error.message : 'Falha ao iniciar aplicativo.';
+      res.status(500).json({ error: msg });
+    }
   });
 
   app.get('/api/weather', async (req: Request, res: Response) => {
@@ -366,9 +763,14 @@ async function startServer() {
         imageMimeType?: unknown;
         currentContext?: {
           userName?: string;
+          defaultCity?: string;
+          use24Hour?: boolean;
+          ttsEnabled?: boolean;
           weather?: WeatherResult;
           stealthMode?: boolean;
           tasksCount?: number;
+          pendingTasks?: string[];
+          activeTimersCount?: number;
         };
       };
 
@@ -384,8 +786,14 @@ async function startServer() {
 
       const ai = getGeminiClient();
 
+      const pendingSummary =
+        Array.isArray(currentContext?.pendingTasks) &&
+        currentContext.pendingTasks.length > 0
+          ? currentContext.pendingTasks.slice(0, 6).join(' | ')
+          : 'Nenhuma tarefa pendente';
+
       const contextBanner = currentContext
-        ? `\n[TELEMETRIA ATUAL DO HUD] Usuário: "${currentContext.userName || 'Senhor'}" | Clima atual: ${currentContext.weather ? `${currentContext.weather.temperatureC}°C (${currentContext.weather.condition}) em ${currentContext.weather.locationName}` : 'Sincronizando'} | Modo Furtivo: ${currentContext.stealthMode ? 'ATIVO' : 'INATIVO'} | Tarefas ativas: ${currentContext.tasksCount ?? 0}.`
+        ? `\n[TELEMETRIA E MEMÓRIA DO HUD] Usuário: "${currentContext.userName || 'Senhor'}" | Cidade padrão: "${currentContext.defaultCity || 'Automática'}" | Relógio: ${currentContext.use24Hour === false ? '12h' : '24h'} | TTS: ${currentContext.ttsEnabled === false ? 'Silenciado' : 'Ativo'} | Clima atual: ${currentContext.weather ? `${currentContext.weather.temperatureC}°C (${currentContext.weather.condition}) em ${currentContext.weather.locationName}` : 'Sincronizando'} | Modo Furtivo: ${currentContext.stealthMode ? 'ATIVO' : 'INATIVO'} | Timers ativos: ${currentContext.activeTimersCount ?? 0} | Tarefas pendentes (${currentContext.tasksCount ?? 0}): ${pendingSummary}.`
         : '';
 
       const contents: Content[] = [];
@@ -439,164 +847,236 @@ async function startServer() {
         type: string;
         payload: Record<string, unknown>;
       }> = [];
+      const executedActions: string[] = [];
       const groundingLinks: Array<{ title: string; uri: string }> = [];
       let weatherUpdate: WeatherResult | undefined;
 
-      const act = parsed.action;
-      const target = parsed.actionTarget?.trim() || '';
+      for (const step of parsed.actions) {
+        const act = step.action;
+        const target = step.target?.trim() || '';
 
-      if (act === 'open_code_studio') {
-        clientActions.push({
-          type: 'open_hud_module',
-          payload: { module: 'code_studio' },
-        });
-      } else if (act === 'open_notes_tasks') {
-        clientActions.push({
-          type: 'open_hud_module',
-          payload: { module: 'notes_tasks' },
-        });
-      } else if (act === 'open_data_analyzer') {
-        clientActions.push({
-          type: 'open_hud_module',
-          payload: { module: 'data_analyzer' },
-        });
-      } else if (act === 'open_system_terminal') {
-        clientActions.push({
-          type: 'open_hud_module',
-          payload: { module: 'system_terminal' },
-        });
-      } else if (act === 'open_vision_cam') {
-        clientActions.push({
-          type: 'open_hud_module',
-          payload: { module: 'vision_cam' },
-        });
-      } else if (act === 'close_module') {
-        clientActions.push({
-          type: 'open_hud_module',
-          payload: { module: 'close' },
-        });
-      } else if (act === 'stealth_on') {
-        clientActions.push({
-          type: 'set_hud_mode',
-          payload: { mode: 'stealth' },
-        });
-      } else if (act === 'stealth_off') {
-        clientActions.push({
-          type: 'set_hud_mode',
-          payload: { mode: 'normal' },
-        });
-      } else if (act === 'diagnostics') {
-        clientActions.push({
-          type: 'set_hud_mode',
-          payload: { mode: 'diagnostics' },
-        });
-      } else if (act === 'clear_log') {
-        clientActions.push({
-          type: 'set_hud_mode',
-          payload: { mode: 'clear_log' },
-        });
-      } else if (act === 'mute_tts') {
-        clientActions.push({
-          type: 'set_hud_mode',
-          payload: { mode: 'mute_tts' },
-        });
-      } else if (act === 'unmute_tts') {
-        clientActions.push({
-          type: 'set_hud_mode',
-          payload: { mode: 'unmute_tts' },
-        });
-      } else if (act === 'update_weather') {
-        try {
-          const w = await fetchOpenMeteoWeather({
-            city: target || 'São Paulo',
-          });
-          weatherUpdate = w;
+        if (act === 'open_module') {
+          const normalizedMod =
+            target === 'terminal' ? 'system_terminal' : target;
           clientActions.push({
-            type: 'update_weather',
-            payload: w as unknown as Record<string, unknown>,
+            type: 'open_hud_module',
+            payload: { module: normalizedMod || 'system_terminal' },
           });
-          finalReply = `Análise atmosférica atualizada para ${w.locationName}, Senhor. Temperatura de ${w.temperatureC}°C com condição ${w.condition.toLowerCase()} e umidade de ${w.humidity}%.`;
-        } catch {
-          // Mantém reply do modelo se a cidade falhar
-        }
-      } else if (act === 'open_link') {
-        const siteName = target || 'Website';
-        const mapped = QUICK_LINKS_MAP[siteName.toLowerCase()];
-        const rawUrl =
-          siteName.startsWith('http://') || siteName.startsWith('https://')
-            ? siteName
-            : mapped || `https://www.google.com/search?q=${encodeURIComponent(siteName)}`;
-        const safeUrl = sanitizeExternalUrl(rawUrl);
-        if (safeUrl) {
+          executedActions.push(`MÓDULO: ${normalizedMod}`);
+        } else if (act === 'open_code_studio') {
           clientActions.push({
-            type: 'open_external_link',
-            payload: { siteName, url: safeUrl },
+            type: 'open_hud_module',
+            payload: { module: 'code_studio' },
           });
-        }
-      } else if (act === 'add_task' || act === 'add_note') {
-        if (target) {
+          executedActions.push('ESTÚDIO DE CÓDIGO');
+        } else if (act === 'open_notes_tasks') {
+          clientActions.push({
+            type: 'open_hud_module',
+            payload: { module: 'notes_tasks' },
+          });
+          executedActions.push('NOTAS E TAREFAS');
+        } else if (act === 'open_data_analyzer') {
+          clientActions.push({
+            type: 'open_hud_module',
+            payload: { module: 'data_analyzer' },
+          });
+          executedActions.push('ANALISADOR DE DADOS');
+        } else if (act === 'open_system_terminal') {
+          clientActions.push({
+            type: 'open_hud_module',
+            payload: { module: 'system_terminal' },
+          });
+          executedActions.push('TERMINAL');
+        } else if (act === 'open_vision_cam') {
+          clientActions.push({
+            type: 'open_hud_module',
+            payload: { module: 'vision_cam' },
+          });
+          executedActions.push('CÂMERA');
+        } else if (act === 'close_module') {
+          clientActions.push({
+            type: 'open_hud_module',
+            payload: { module: 'close' },
+          });
+          executedActions.push('FECHAR MÓDULO');
+        } else if (act === 'stealth_on') {
+          clientActions.push({
+            type: 'set_hud_mode',
+            payload: { mode: 'stealth' },
+          });
+          executedActions.push('MODO FURTIVO ATIVO');
+        } else if (act === 'stealth_off') {
+          clientActions.push({
+            type: 'set_hud_mode',
+            payload: { mode: 'normal' },
+          });
+          executedActions.push('MODO PADRÃO');
+        } else if (act === 'diagnostics') {
+          clientActions.push({
+            type: 'set_hud_mode',
+            payload: { mode: 'diagnostics' },
+          });
+          executedActions.push('DIAGNÓSTICO');
+        } else if (act === 'clear_log') {
+          clientActions.push({
+            type: 'set_hud_mode',
+            payload: { mode: 'clear_log' },
+          });
+          executedActions.push('LOG LIMPO');
+        } else if (act === 'mute_tts') {
+          clientActions.push({
+            type: 'set_hud_mode',
+            payload: { mode: 'mute_tts' },
+          });
+          executedActions.push('VOZ SILENCIADA');
+        } else if (act === 'unmute_tts') {
+          clientActions.push({
+            type: 'set_hud_mode',
+            payload: { mode: 'unmute_tts' },
+          });
+          executedActions.push('VOZ ATIVA');
+        } else if (act === 'set_user_name' && target) {
+          clientActions.push({
+            type: 'update_prefs',
+            payload: { userName: target },
+          });
+          executedActions.push(`USUÁRIO: ${target}`);
+        } else if (act === 'set_default_city' && target) {
+          clientActions.push({
+            type: 'update_prefs',
+            payload: { defaultCity: target },
+          });
+          executedActions.push(`CIDADE PADRÃO: ${target}`);
+        } else if (act === 'set_timer') {
+          const durationSec = Math.max(
+            5,
+            Math.min(86400, Math.round(step.durationSeconds ?? 60))
+          );
+          const label = target || 'Cronômetro Tático';
+          clientActions.push({
+            type: 'set_timer',
+            payload: { label, durationSec },
+          });
+          executedActions.push(`TIMER (${durationSec}s)`);
+        } else if (act === 'launch_app') {
+          const appId = normalizeLaunchAppId(target);
+          if (appId) {
+            const launchRes = await safeLaunchAllowlistedApp(appId);
+            clientActions.push({
+              type: 'launch_app',
+              payload: launchRes as unknown as Record<string, unknown>,
+            });
+            executedActions.push(`APP: ${launchRes.label.toUpperCase()}`);
+          }
+        } else if (act === 'update_weather') {
+          try {
+            const w = await fetchOpenMeteoWeather({
+              city: target || currentContext?.defaultCity || 'São Paulo',
+            });
+            weatherUpdate = w;
+            clientActions.push({
+              type: 'update_weather',
+              payload: w as unknown as Record<string, unknown>,
+            });
+            executedActions.push(`CLIMA: ${w.locationName}`);
+            if (parsed.actions.length === 1) {
+              finalReply = `Análise atmosférica atualizada para ${w.locationName}, ${currentContext?.userName || 'Senhor'}. Temperatura de ${w.temperatureC}°C com condição ${w.condition.toLowerCase()} e umidade de ${w.humidity}%.`;
+            }
+          } catch {
+            // Mantém reply do modelo se a cidade falhar
+          }
+        } else if (act === 'open_link') {
+          const siteName = target || 'Website';
+          const mapped = QUICK_LINKS_MAP[siteName.toLowerCase()];
+          const rawUrl =
+            siteName.startsWith('http://') || siteName.startsWith('https://')
+              ? siteName
+              : mapped ||
+                `https://www.google.com/search?q=${encodeURIComponent(siteName)}`;
+          const safeUrl = sanitizeExternalUrl(rawUrl);
+          if (safeUrl) {
+            clientActions.push({
+              type: 'open_external_link',
+              payload: { siteName, url: safeUrl },
+            });
+            executedActions.push(`LINK: ${siteName.toUpperCase()}`);
+          }
+        } else if (act === 'add_task' || act === 'add_note') {
+          if (target) {
+            clientActions.push({
+              type: 'manage_notes_tasks',
+              payload: {
+                action: 'add',
+                text: target,
+                itemType: act === 'add_note' ? 'note' : 'task',
+              },
+            });
+            executedActions.push(
+              act === 'add_note' ? 'NOTA ADICIONADA' : 'TAREFA ADICIONADA'
+            );
+          }
+        } else if (act === 'complete_task') {
           clientActions.push({
             type: 'manage_notes_tasks',
+            payload: { action: 'complete', text: target },
+          });
+          executedActions.push('TAREFA CONCLUÍDA');
+        } else if (act === 'delete_task') {
+          clientActions.push({
+            type: 'manage_notes_tasks',
+            payload: { action: 'delete', text: target },
+          });
+          executedActions.push('TAREFA REMOVIDA');
+        } else if (act === 'clear_completed_tasks') {
+          clientActions.push({
+            type: 'manage_notes_tasks',
+            payload: { action: 'clear_completed' },
+          });
+          executedActions.push('CONCLUÍDAS LIMPAS');
+        } else if (act === 'write_code') {
+          clientActions.push({
+            type: 'write_to_code_studio',
             payload: {
-              action: 'add',
-              text: target,
-              itemType: act === 'add_note' ? 'note' : 'task',
+              title: target || 'jarvis_script.ts',
+              language: step.language || 'typescript',
+              code: step.code || '// Código gerado pelo J.A.R.V.I.S.',
             },
           });
-        }
-      } else if (act === 'complete_task') {
-        clientActions.push({
-          type: 'manage_notes_tasks',
-          payload: { action: 'complete', text: target },
-        });
-      } else if (act === 'delete_task') {
-        clientActions.push({
-          type: 'manage_notes_tasks',
-          payload: { action: 'delete', text: target },
-        });
-      } else if (act === 'clear_completed_tasks') {
-        clientActions.push({
-          type: 'manage_notes_tasks',
-          payload: { action: 'clear_completed' },
-        });
-      } else if (act === 'write_code') {
-        clientActions.push({
-          type: 'write_to_code_studio',
-          payload: {
-            title: target || 'jarvis_script.ts',
-            language: parsed.actionLanguage || 'typescript',
-            code: parsed.actionCode || '// Código gerado pelo J.A.R.V.I.S.',
-          },
-        });
-      } else if (act === 'web_search') {
-        try {
-          const searchRes = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: target || message.trim(),
-            config: {
-              systemInstruction: JARVIS_SYSTEM_INSTRUCTION,
-              tools: [{ googleSearch: {} }],
-            },
-          });
-          if (searchRes.text?.trim()) {
-            finalReply = searchRes.text.trim();
-          }
-          const chunks =
-            searchRes.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-          for (const chunk of chunks) {
-            const web = chunk.web;
-            if (web?.uri) {
-              const safe = sanitizeExternalUrl(web.uri);
-              if (safe) {
-                groundingLinks.push({
-                  title: web.title || safe,
-                  uri: safe,
-                });
+          executedActions.push('CÓDIGO GERADO');
+        } else if (act === 'web_search') {
+          try {
+            const searchRes = await ai.models.generateContent({
+              model: 'gemini-4-hydrogen',
+              contents: target || message.trim(),
+              config: {
+                systemInstruction: JARVIS_SYSTEM_INSTRUCTION + contextBanner,
+                tools: [{ googleSearch: {} }],
+              },
+            });
+            if (searchRes.text?.trim()) {
+              finalReply =
+                parsed.actions.length > 1
+                  ? `${searchRes.text.trim()}\n\n${finalReply}`
+                  : searchRes.text.trim();
+            }
+            const chunks =
+              searchRes.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+            for (const chunk of chunks) {
+              const web = chunk.web;
+              if (web?.uri) {
+                const safe = sanitizeExternalUrl(web.uri);
+                if (safe) {
+                  groundingLinks.push({
+                    title: web.title || safe,
+                    uri: safe,
+                  });
+                }
               }
             }
+            executedActions.push('BUSCA WEB');
+          } catch {
+            // Mantém a resposta estruturada inicial se a busca web falhar
           }
-        } catch {
-          // Mantém a resposta estruturada inicial se a busca web falhar
         }
       }
 
@@ -604,9 +1084,10 @@ async function startServer() {
 
       res.json({
         reply: finalReply,
-        action: act,
+        action: parsed.action,
         status,
         clientActions,
+        executedActions,
         groundingLinks,
         latencyMs,
         weatherUpdate,
@@ -731,7 +1212,10 @@ async function startServer() {
 
   if (!isProd) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -743,7 +1227,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`J.A.R.V.I.S. AI HUD server active on http://0.0.0.0:${PORT}`);
   });
 }

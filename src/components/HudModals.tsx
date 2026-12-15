@@ -12,8 +12,14 @@ import {
   FolderOpen,
 } from 'lucide-react';
 import {
+  Save,
+  AppWindow,
+} from 'lucide-react';
+import {
+  CodeSnippetItem,
   CodeStudioState,
   HudModuleId,
+  LaunchableAppId,
   NoteTaskItem,
   WorkspaceCategory,
 } from '../types/hud';
@@ -23,7 +29,12 @@ interface HudModalsProps {
   activeCategory: WorkspaceCategory;
   onClose: () => void;
   codeStudio: CodeStudioState;
+  codeSnippets: CodeSnippetItem[];
   onUpdateCodeStudio: (next: CodeStudioState) => void;
+  onSaveSnippet: () => void;
+  onSelectSnippet: (snippet: CodeSnippetItem) => void;
+  onDeleteSnippet: (id: string) => void;
+  onLaunchApp: (appId: LaunchableAppId) => void;
   notes: NoteTaskItem[];
   onAddNote: (text: string, type: 'note' | 'task') => void;
   onToggleNote: (id: string) => void;
@@ -120,7 +131,12 @@ export const HudModals: React.FC<HudModalsProps> = ({
   activeCategory,
   onClose,
   codeStudio,
+  codeSnippets,
   onUpdateCodeStudio,
+  onSaveSnippet,
+  onSelectSnippet,
+  onDeleteSnippet,
+  onLaunchApp,
   notes,
   onAddNote,
   onToggleNote,
@@ -314,31 +330,71 @@ export const HudModals: React.FC<HudModalsProps> = ({
                     className="w-28 px-2.5 py-1 text-xs font-tech bg-[#06141A] border border-[#007A8C] text-[#00F0FF] uppercase focus:outline-none focus:border-[#00F0FF]"
                   />
                 </div>
-                <button
-                  type="button"
-                  onClick={handleCopyCode}
-                  className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-tech border border-[#00F0FF]/50 text-[#00F0FF] hover:bg-[#00F0FF]/15 cursor-pointer"
-                >
-                  {copied ? (
-                    <>
-                      <Check className="w-3.5 h-3.5" />
-                      <span>COPIADO</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>COPIAR CÓDIGO</span>
-                    </>
-                  )}
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onSaveSnippet}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-tech border border-[#007A8C] text-[#00D8FF] hover:border-[#00F0FF] hover:text-[#E6FFFF] cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>SALVAR SNIPPET</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyCode}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-tech border border-[#00F0FF]/50 text-[#00F0FF] hover:bg-[#00F0FF]/15 cursor-pointer"
+                  >
+                    {copied ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" />
+                        <span>COPIADO</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>COPIAR CÓDIGO</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
+
+              {codeSnippets.length > 0 && (
+                <div className="flex items-center gap-2 overflow-x-auto pb-1 hud-scroll">
+                  <span className="font-tech text-[10px] text-[#007A8C] uppercase shrink-0">
+                    SNIPPETS:
+                  </span>
+                  {codeSnippets.map((snip) => (
+                    <div
+                      key={snip.id}
+                      className="inline-flex items-center gap-1 border border-[#0B2E36] bg-[#06141A]/75 px-2 py-0.5 shrink-0"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSelectSnippet(snip)}
+                        className="font-tech text-[11px] text-[#00D8FF] hover:text-[#E6FFFF] cursor-pointer"
+                      >
+                        {snip.title}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteSnippet(snip.id)}
+                        aria-label={`Excluir snippet ${snip.title}`}
+                        className="text-[#007A8C] hover:text-[#FF9E00] cursor-pointer"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <textarea
                 value={codeStudio.code}
                 onChange={(e) =>
                   onUpdateCodeStudio({ ...codeStudio, code: e.target.value })
                 }
-                rows={11}
+                rows={10}
                 spellCheck={false}
                 className="w-full p-3 font-tech text-xs leading-relaxed bg-[#020406] border border-[#007A8C]/70 text-[#E6FFFF] focus:outline-none focus:border-[#00F0FF] hud-scroll"
               />
@@ -634,7 +690,7 @@ export const HudModals: React.FC<HudModalsProps> = ({
           )}
 
           {activeModule === 'workspace_dir' && (
-            <div className="flex flex-col gap-3">
+            <div className="flex flex-col gap-4">
               <p className="font-tech text-xs text-[#00D8FF]">
                 Ações rápidas vinculadas à categoria {activeCategory}:
               </p>
@@ -662,6 +718,38 @@ export const HudModals: React.FC<HudModalsProps> = ({
                   </button>
                 ))}
               </div>
+
+              {activeCategory === 'Programas' && (
+                <div className="pt-2 border-t border-[#0B2E36]">
+                  <p className="font-tech text-[11px] text-[#007A8C] uppercase mb-2">
+                    EXECUTÁVEIS LOCAIS AUTORIZADOS (ALLOWLIST):
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {(
+                      [
+                        { id: 'browser', label: 'Navegador Padrão' },
+                        { id: 'code_editor', label: 'Editor de Código' },
+                        { id: 'terminal', label: 'Terminal Local' },
+                        { id: 'calculator', label: 'Calculadora' },
+                        { id: 'file_manager', label: 'Gerenciador de Arquivos' },
+                      ] as Array<{ id: LaunchableAppId; label: string }>
+                    ).map((app) => (
+                      <button
+                        key={app.id}
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onLaunchApp(app.id);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-tech border border-[#007A8C] bg-[#06141A] text-[#00D8FF] hover:border-[#00F0FF] hover:text-[#E6FFFF] cursor-pointer"
+                      >
+                        <AppWindow className="w-3.5 h-3.5 text-[#00F0FF]" />
+                        <span>{app.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>

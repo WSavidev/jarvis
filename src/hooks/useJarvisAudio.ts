@@ -17,6 +17,7 @@ interface SpeechRecognitionLike {
   lang: string;
   continuous: boolean;
   interimResults: boolean;
+  onspeechstart: (() => void) | null;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
   onerror: ((event: { error?: string }) => void) | null;
   onend: (() => void) | null;
@@ -29,10 +30,23 @@ interface WindowWithSpeech extends Window {
   webkitSpeechRecognition?: new () => SpeechRecognitionLike;
 }
 
+export type WakeModeStatus = 'off' | 'standby' | 'awake';
+
+function normalizePtText(input: string): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+const WAKE_WORD_REGEX = /\b(jarvis|jarves|jarvas|jarvisss|yarvis)\b[,.:;!?]*/i;
+
 export function useJarvisAudio(onTranscriptReady: (text: string) => void) {
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
+  const [wakeStatus, setWakeStatus] = useState<WakeModeStatus>('off');
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -41,6 +55,10 @@ export function useJarvisAudio(onTranscriptReady: (text: string) => void) {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const currentSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const continuousModeRef = useRef(false);
+  const wakeWordModeRef = useRef(false);
+  const awakeUntilRef = useRef<number>(0);
+  const awakeTimerRef = useRef<number | null>(null);
+  const isSpeakingRef = useRef(false);
   const onTranscriptRef = useRef(onTranscriptReady);
   onTranscriptRef.current = onTranscriptReady;
 
@@ -86,8 +104,103 @@ export function useJarvisAudio(onTranscriptReady: (text: string) => void) {
     [stopMeterLoop]
   );
 
+  const stopSpeaking = useCallback(() => {
+    if (currentSourceRef.current) {
+      try {
+        currentSourceRef.current.stop();
+      } catch {
+        // ignore
+      }
+      currentSourceRef.current = null;
+    }
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    isSpeakingRef.current = false;
+    setIsSpeaking(false);
+    stopMeterLoop();
+  }, [stopMeterLoop]);
+
+  const clearAwakeWindow = useCallback(() => {
+    awakeUntilRef.current = 0;
+    if (awakeTimerRef.current !== null) {
+      window.clearTimeout(awakeTimerRef.current);
+      awakeTimerRef.current = null;
+    }
+    if (wakeWordModeRef.current) {
+      setWakeStatus('standby');
+    } else {
+      setWakeStatus('off');
+    }
+  }, []);
+
+  const armAwakeWindow = useCallback(() => {
+    awakeUntilRef.current = Date.now() + 9000;
+    setWakeStatus('awake');
+    if (awakeTimerRef.current !== null) {
+      window.clearTimeout(awakeTimerRef.current);
+    }
+    awakeTimerRef.current = window.setTimeout(() => {
+      clearAwakeWindow();
+    }, 9000);
+  }, [clearAwakeWindow]);
+
+  const processRecognizedTranscript = useCallback(
+    (rawTranscript: string) => {
+      const trimmed = rawTranscript.trim();
+      if (!trimmed) return;
+
+      if (!wakeWordModeRef.current) {
+        if (isSpeakingRef.current) {
+          stopSpeaking();
+        }
+        onTranscriptRef.current(trimmed);
+        return;
+      }
+
+      const normalized = normalizePtText(trimmed);
+      const match = WAKE_WORD_REGEX.exec(normalized);
+
+      if (match) {
+        // Wake-word detectada -> interrompe fala atual (Barge-In)
+        if (isSpeakingRef.current) {
+          stopSpeaking();
+        }
+        const matchEnd = match.index + match[0].length;
+        const remainderNormalized = normalized.slice(matchEnd).trim();
+        const remainderRaw = trimmed.slice(matchEnd).trim();
+
+        if (remainderNormalized.length >= 2) {
+          clearAwakeWindow();
+          onTranscriptRef.current(remainderRaw || remainderNormalized);
+        } else {
+          armAwakeWindow();
+        }
+        return;
+      }
+
+      // Se a janela pós-wake-word está aberta, envia o próximo comando diretamente
+      if (Date.now() <= awakeUntilRef.current) {
+        if (isSpeakingRef.current) {
+          stopSpeaking();
+        }
+        clearAwakeWindow();
+        onTranscriptRef.current(trimmed);
+      }
+    },
+    [armAwakeWindow, clearAwakeWindow, stopSpeaking]
+  );
+
   const stopListening = useCallback(() => {
     continuousModeRef.current = false;
+    wakeWordModeRef.current = false;
+    awakeUntilRef.current = 0;
+    if (awakeTimerRef.current !== null) {
+      window.clearTimeout(awakeTimerRef.current);
+      awakeTimerRef.current = null;
+    }
+    setWakeStatus('off');
+
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
@@ -115,13 +228,20 @@ export function useJarvisAudio(onTranscriptReady: (text: string) => void) {
   }, [stopMeterLoop]);
 
   const startListening = useCallback(
-    async (continuous = false) => {
+    async (continuous = false, wakeWord = false) => {
       if (isListening) {
         stopListening();
         return;
       }
 
+      // Barge-In ao ativar escuta enquanto o J.A.R.V.I.S. fala
+      if (isSpeakingRef.current) {
+        stopSpeaking();
+      }
+
       continuousModeRef.current = continuous;
+      wakeWordModeRef.current = continuous && wakeWord;
+      setWakeStatus(continuous && wakeWord ? 'standby' : 'off');
 
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -146,17 +266,34 @@ export function useJarvisAudio(onTranscriptReady: (text: string) => void) {
           const rec = new SpeechRec();
           rec.lang = 'pt-BR';
           rec.continuous = continuous;
-          rec.interimResults = false;
+          rec.interimResults = true;
+
+          rec.onspeechstart = () => {
+            if (!wakeWordModeRef.current && isSpeakingRef.current) {
+              stopSpeaking();
+            }
+          };
 
           rec.onresult = (event) => {
             const results = event.results;
             const last = results[results.length - 1];
-            if (last && last.isFinal) {
-              const transcript = last[0]?.transcript?.trim();
-              if (transcript) {
-                onTranscriptRef.current(transcript);
+            if (!last) return;
+
+            const transcript = last[0]?.transcript?.trim() || '';
+            if (!transcript) return;
+
+            if (!last.isFinal) {
+              // Barge-in imediato durante fala interina quando detectar wake-word ou modo direto
+              if (isSpeakingRef.current) {
+                const norm = normalizePtText(transcript);
+                if (!wakeWordModeRef.current || WAKE_WORD_REGEX.test(norm)) {
+                  stopSpeaking();
+                }
               }
+              return;
             }
+
+            processRecognizedTranscript(transcript);
           };
 
           rec.onerror = () => {
@@ -209,11 +346,11 @@ export function useJarvisAudio(onTranscriptReady: (text: string) => void) {
                   try {
                     const data = JSON.parse(cleaned) as { transcript?: string };
                     if (data.transcript) {
-                      onTranscriptRef.current(data.transcript);
+                      processRecognizedTranscript(data.transcript);
                     }
                   } catch {
                     if (cleaned && !cleaned.startsWith('<')) {
-                      onTranscriptRef.current(cleaned);
+                      processRecognizedTranscript(cleaned);
                     }
                   }
                 }
@@ -230,30 +367,22 @@ export function useJarvisAudio(onTranscriptReady: (text: string) => void) {
         stopListening();
       }
     },
-    [getAudioContext, isListening, startAnalyserMeter, stopListening]
+    [
+      getAudioContext,
+      isListening,
+      processRecognizedTranscript,
+      startAnalyserMeter,
+      stopListening,
+      stopSpeaking,
+    ]
   );
-
-  const stopSpeaking = useCallback(() => {
-    if (currentSourceRef.current) {
-      try {
-        currentSourceRef.current.stop();
-      } catch {
-        // ignore
-      }
-      currentSourceRef.current = null;
-    }
-    if ('speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
-    setIsSpeaking(false);
-    stopMeterLoop();
-  }, [stopMeterLoop]);
 
   const speakText = useCallback(
     async (text: string) => {
       stopSpeaking();
       if (!text.trim()) return;
 
+      isSpeakingRef.current = true;
       setIsSpeaking(true);
 
       try {
@@ -285,6 +414,9 @@ export function useJarvisAudio(onTranscriptReady: (text: string) => void) {
           throw new Error('TTS payload invalid');
         }
 
+        // Se houve Barge-In enquanto o áudio era baixado, cancela reprodução
+        if (!isSpeakingRef.current) return;
+
         const binary = atob(data.audioBase64);
         const bytes = new Uint8Array(binary.length);
         for (let i = 0; i < binary.length; i++) {
@@ -293,6 +425,8 @@ export function useJarvisAudio(onTranscriptReady: (text: string) => void) {
 
         const ctx = getAudioContext();
         const audioBuffer = await ctx.decodeAudioData(bytes.buffer);
+        if (!isSpeakingRef.current) return;
+
         const source = ctx.createBufferSource();
         source.buffer = audioBuffer;
 
@@ -308,34 +442,61 @@ export function useJarvisAudio(onTranscriptReady: (text: string) => void) {
 
         source.onended = () => {
           currentSourceRef.current = null;
+          isSpeakingRef.current = false;
           setIsSpeaking(false);
           stopMeterLoop();
         };
 
         source.start(0);
       } catch {
-        // Browser speechSynthesis fallback
+        if (!isSpeakingRef.current) return;
         if ('speechSynthesis' in window) {
           const utterance = new SpeechSynthesisUtterance(text);
           utterance.lang = 'pt-BR';
           utterance.rate = 1.02;
           utterance.pitch = 0.92;
           utterance.onend = () => {
+            isSpeakingRef.current = false;
             setIsSpeaking(false);
             stopMeterLoop();
           };
           utterance.onerror = () => {
+            isSpeakingRef.current = false;
             setIsSpeaking(false);
             stopMeterLoop();
           };
           window.speechSynthesis.speak(utterance);
         } else {
+          isSpeakingRef.current = false;
           setIsSpeaking(false);
         }
       }
     },
     [getAudioContext, startAnalyserMeter, stopMeterLoop, stopSpeaking]
   );
+
+  const playAlertChime = useCallback(() => {
+    try {
+      const ctx = getAudioContext();
+      const now = ctx.currentTime;
+      const notes = [880, 1174.66, 1318.5];
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+        gain.gain.setValueAtTime(0.001, now + idx * 0.14);
+        gain.gain.exponentialRampToValueAtTime(0.14, now + idx * 0.14 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.28);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + idx * 0.14);
+        osc.stop(now + idx * 0.14 + 0.3);
+      });
+    } catch {
+      // ignore audio context errors
+    }
+  }, [getAudioContext]);
 
   useEffect(() => {
     return () => {
@@ -351,9 +512,11 @@ export function useJarvisAudio(onTranscriptReady: (text: string) => void) {
     isListening,
     isSpeaking,
     audioLevel,
+    wakeStatus,
     startListening,
     stopListening,
     speakText,
     stopSpeaking,
+    playAlertChime,
   };
 }

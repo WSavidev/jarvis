@@ -1,6 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Wifi, WifiOff, RefreshCw } from 'lucide-react';
-import { ReactorState } from '../types/hud';
+import { ReactorState, SystemTelemetry } from '../types/hud';
 
 interface LeftTelemetryPanelProps {
   now: Date;
@@ -19,6 +19,13 @@ interface LeftTelemetryPanelProps {
   onPingDiagnostic: () => void;
 }
 
+function formatUptime(totalSec: number): string {
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, '0')}m`;
+  return `${mins}m`;
+}
+
 export const LeftTelemetryPanel: React.FC<LeftTelemetryPanelProps> = ({
   now,
   use24Hour,
@@ -35,6 +42,43 @@ export const LeftTelemetryPanel: React.FC<LeftTelemetryPanelProps> = ({
   stealthMode,
   onPingDiagnostic,
 }) => {
+  const [sysTelemetry, setSysTelemetry] = useState<SystemTelemetry | null>(null);
+
+  useEffect(() => {
+    let active = true;
+
+    const fetchTelemetry = async () => {
+      try {
+        const res = await fetch('/api/system/telemetry');
+        if (!res.ok) return;
+        const raw = await res.text();
+        const cleaned = raw.replace(/```json|```/g, '').trim();
+        if (!cleaned || cleaned.startsWith('<')) return;
+        const parsed = JSON.parse(cleaned) as SystemTelemetry;
+        if (active && typeof parsed.memPercent === 'number') {
+          setSysTelemetry(parsed);
+        }
+      } catch {
+        // Fallback silencioso para as props locais de telemetria
+      }
+    };
+
+    fetchTelemetry();
+    const timer = window.setInterval(fetchTelemetry, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const displayedMemoryPercent = sysTelemetry
+    ? sysTelemetry.memPercent
+    : memoryPercent;
+  const displayedMemoryDetail = sysTelemetry
+    ? `${sysTelemetry.memUsedGb}G / ${sysTelemetry.memTotalGb}G (${sysTelemetry.memPercent}%)`
+    : memoryDetail;
+  const displayedCpuPercent = sysTelemetry ? sysTelemetry.cpuPercent : null;
+
   const monthName = now.toLocaleDateString('pt-BR', { month: 'long' }).toLowerCase();
   const dayNumber = String(now.getDate()).padStart(2, '0');
   const weekday = now.toLocaleDateString('pt-BR', { weekday: 'long' }).toLowerCase();
@@ -46,8 +90,10 @@ export const LeftTelemetryPanel: React.FC<LeftTelemetryPanelProps> = ({
     second: '2-digit',
   });
 
-  const batteryStatusLabel = batteryLevel >= 75 ? 'Alta' : batteryLevel >= 35 ? 'Normal' : 'Baixa';
-  const batteryStrokeDashoffset = 226.2 * (1 - Math.max(0, Math.min(100, batteryLevel)) / 100);
+  const batteryStatusLabel =
+    batteryLevel >= 75 ? 'Alta' : batteryLevel >= 35 ? 'Normal' : 'Baixa';
+  const batteryStrokeDashoffset =
+    226.2 * (1 - Math.max(0, Math.min(100, batteryLevel)) / 100);
 
   const commStatus = !isOnline
     ? 'DESCONECTADO'
@@ -156,13 +202,13 @@ export const LeftTelemetryPanel: React.FC<LeftTelemetryPanelProps> = ({
                 ALOCAÇÃO DE MEMÓRIA
               </span>
               <span className="font-tech text-xs text-[#E6FFFF] tabular-nums">
-                {memoryDetail}
+                {displayedMemoryDetail}
               </span>
             </div>
             <div className="relative h-2.5 w-full bg-[#0B2E36]/60 border border-[#007A8C]/60 overflow-hidden">
               <div
                 className="h-full bg-gradient-to-r from-[#007A8C] via-[#00D8FF] to-[#00F0FF] transition-all duration-500"
-                style={{ width: `${memoryPercent}%` }}
+                style={{ width: `${displayedMemoryPercent}%` }}
               />
               <div
                 className="absolute inset-0 pointer-events-none opacity-40"
@@ -172,6 +218,15 @@ export const LeftTelemetryPanel: React.FC<LeftTelemetryPanelProps> = ({
                 }}
               />
             </div>
+            {sysTelemetry && (
+              <div className="flex items-center justify-between font-tech text-[10px] text-[#007A8C] mt-1 tabular-nums">
+                <span>CPU {displayedCpuPercent}%</span>
+                <span>
+                  {sysTelemetry.platform.toUpperCase()} · ATIVO{' '}
+                  {formatUptime(sysTelemetry.uptimeSec)}
+                </span>
+              </div>
+            )}
           </div>
 
           <div>
